@@ -1,0 +1,9 @@
+/target
+/dist
+/_internal
+/mockups
+/docs/*.pdf
+.vscode/
+.idea/
+.env*
+*.log

@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<title>WindowSplit</title>
+<style>/*__CSS__*/</style>
+</head>
+<body>
+<!-- 기본 제목 표시줄 대신 직접 그린다: 빈 곳을 끌면 창 이동, 두 번 누르면 최대화(Rust가 처리). -->
+<header class="titlebar" id="titlebar">
+  <div class="brand" data-i18n-tip="brandTip">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="3" width="11" height="18" rx="3" fill="#1A6FE0"/><rect x="15" y="3" width="7" height="8" rx="2.2" fill="#4E9BFF"/><rect x="15" y="13" width="7" height="8" rx="2.2" fill="#F28C28"/></svg>
+    <span class="bn">WindowSplit</span>
+  </div>
+  <div class="tabs" id="tabs"></div>
+  <button class="tbtn" id="more" hidden aria-haspopup="menu"></button>
+  <button class="tbtn" id="addTpl" data-add="1" data-i18n-tip="newTpl"></button>
+  <span class="drag"></span>
+  <button class="tbtn" id="gear" data-i18n-tip="settings" aria-haspopup="dialog"></button>
+  <span class="tsep"></span>
+  <!-- 창 단추는 Tab 정지점에서 뺀다(마우스와 Alt+F4로 충분). -->
+  <button class="cap" id="wmin" tabindex="-1" data-i18n-tip="minimize"><svg viewBox="0 0 10 10" aria-hidden="true"><path d="M0 5.5h10" stroke="currentColor" stroke-width="1"/></svg></button>
+  <button class="cap" id="wmax" tabindex="-1" data-i18n-tip="maximize"><svg class="mx" viewBox="0 0 10 10" aria-hidden="true"><rect x=".5" y=".5" width="9" height="9" rx="1.5" fill="none" stroke="currentColor" stroke-width="1"/></svg><svg class="rs" viewBox="0 0 10 10" aria-hidden="true"><rect x=".5" y="2.5" width="7" height="7" rx="1.2" fill="none" stroke="currentColor" stroke-width="1"/><path d="M2.5 2.5V1.7c0-.7.5-1.2 1.2-1.2h4.6c.7 0 1.2.5 1.2 1.2v4.6c0 .7-.5 1.2-1.2 1.2h-.8" fill="none" stroke="currentColor" stroke-width="1"/></svg></button>
+  <button class="cap x" id="wclose" tabindex="-1" data-i18n-tip="close"><svg viewBox="0 0 10 10" aria-hidden="true"><path d="M.5.5l9 9M9.5.5l-9 9" stroke="currentColor" stroke-width="1"/></svg></button>
+</header>
+<div class="toolbar" id="bar" role="toolbar"></div>
+<main class="body">
+  <section class="work">
+    <div class="stagehd" id="stagehd"></div>
+    <div class="stage" id="host">
+      <div class="bezel" id="wrap">
+        <div class="grid" id="zones"></div>
+        <span class="tip" id="tip" hidden></span>
+      </div>
+      <div class="onb" id="onb" hidden></div>
+    </div>
+    <div class="hint" id="hint" aria-live="polite"></div>
+    <!-- 첫 실행 안내(INIT.intro 또는 설정의 "처음 안내 다시 보기"). 무대 위에만 덮는다. -->
+    <div class="intro" id="intro" hidden></div>
+  </section>
+  <aside class="panel" id="panel">
+    <section class="card tcard">
+      <div class="tch">
+        <input class="tname" id="name" maxlength="40" spellcheck="false" autocomplete="off" data-i18n-tip="lblName">
+        <svg class="tpen" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20h4L18.5 9.5a2.1 2.1 0 0 0-4-4L4 16v4zM13.5 6.5l4 4"/></svg>
+        <button class="ibtn sm" id="delTpl" data-i18n-tip="delTpl"></button>
+      </div>
+      <div class="tsub" id="tsub"></div>
+      <div class="tstat" id="tstat" hidden></div>
+      <button class="tmore" id="tmore" hidden></button>
+      <div class="srow col"><span class="lbl" data-i18n="lblMon"></span><div class="mons" id="mons"></div></div>
+      <div class="srow"><span class="lbl" data-i18n="lblHk"></span><div class="kw"><div class="kcap" id="hk" tabindex="0" aria-describedby="hkErr"></div><button class="ibtn sm" data-clr="hk"></button></div><div class="kerr" id="hkErr" role="alert" hidden></div></div>
+      <div class="srow"><span class="lbl" data-i18n="lblHkl"></span><div class="kw"><div class="kcap" id="hkl" tabindex="0" aria-describedby="hklErr"></div><button class="ibtn sm" data-clr="hkl"></button></div><div class="kerr" id="hklErr" role="alert" hidden></div></div>
+    </section>
+    <div class="ghd" id="ghd"></div>
+    <div class="zlist" id="cards"></div>
+  </aside>
+</main>
+<footer class="foot">
+  <button class="btn" id="test"></button>
+  <button class="btn ghost" id="fill"></button>
+  <span class="small mute thint" id="testHint"></span>
+  <span class="grow"></span>
+  <span class="state" id="dirty" role="status"></span>
+  <button class="btn" id="cancel" data-i18n="close"></button>
+  <button class="btn primary save" id="save" data-i18n-tip="saveTip"><span class="svl" data-i18n="save"></span><span class="svc" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12.5 4.5 4.5L19 7.5"/></svg></span></button>
+</footer>
+<div class="pop menu" id="menu" role="menu" hidden></div>
+<div class="pop menu ctx" id="ctx" role="menu" hidden></div>
+<div class="pop menu" id="morepop" role="menu" hidden></div>
+<div class="pop settings" id="settings" role="dialog" hidden>
+  <div class="pophd"><span data-i18n="settings"></span><small data-i18n="settingsSub"></small></div>
+  <div class="sfl"><span data-i18n="language"></span><select class="selx" id="lang"></select></div>
+  <p class="phelp" data-i18n="langTip"></p>
+  <div class="sfl"><span data-i18n="theme"></span><div class="seg" id="themeSeg"></div></div>
+  <p class="phelp" data-i18n="themeTip"></p>
+  <div class="msep"></div>
+  <div id="gkeys"></div>
+  <div class="msep"></div>
+  <div class="sfl"><span></span><button class="btn sm" id="introAgain" data-i18n="introAgain"></button></div>
+</div>
+<div class="toast" id="toast" hidden></div>
+<!-- 앱 안 확인 대화상자(confirm 대신). 포커스를 가두고 Esc = 취소. -->
+<div class="dlgwrap" id="dlg" hidden>
+  <div class="dlg" role="alertdialog" aria-modal="true" aria-labelledby="dlgT" aria-describedby="dlgB">
+    <h2 id="dlgT"></h2>
+    <p id="dlgB"></p>
+    <div class="dlgf"><button class="btn" id="dlgOk"></button><button class="btn" id="dlgNo"></button></div>
+  </div>
+</div>
+<script>/*__JS__*/</script>
+</body>
+</html>
