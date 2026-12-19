@@ -1,0 +1,261 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'nonce-__NONCE__'; style-src 'nonce-__NONCE__'; img-src 'none'; connect-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'; object-src 'none'; worker-src 'none'; media-src 'none'; font-src 'none'">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>WindowSplit</title>
+  <style nonce="__NONCE__">__STYLE__</style>
+</head>
+<body data-state="start" data-hero="ready">
+<div id="wizard">
+  <header data-drag>
+    <div id="languages" role="group">
+      <button lang="en" aria-label="English">EN</button>
+      <button lang="ko" aria-label="한국어">한</button>
+      <button lang="zh" aria-label="中文">中</button>
+      <button lang="ja" aria-label="日本語">日</button>
+    </div>
+    <div id="steps" role="img"><i></i><i></i><i></i></div>
+    <button id="close" class="icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
+  </header>
+
+  <main id="content">
+    <div id="hero" data-drag aria-hidden="true">
+      <svg viewBox="0 0 340 168" xmlns="http://www.w3.org/2000/svg" fill="none">
+        <defs>
+          <pattern id="grid" width="12" height="12" patternUnits="userSpaceOnUse">
+            <circle cx="6" cy="6" r=".9" fill="currentColor"/>
+          </pattern>
+          <radialGradient id="fade">
+            <stop offset=".44" stop-color="white"/><stop offset="1" stop-color="white" stop-opacity="0"/>
+          </radialGradient>
+          <mask id="halo"><ellipse cx="170" cy="84" rx="166" ry="86" fill="url(#fade)"/></mask>
+          <linearGradient id="bezel" x1=".12" y1="0" x2=".88" y2="1">
+            <stop stop-color="#f7f9fc"/><stop offset=".48" stop-color="#d8dee8"/><stop offset="1" stop-color="#9ca6b8"/>
+          </linearGradient>
+          <linearGradient id="bezelDark" x1=".12" y1="0" x2=".88" y2="1">
+            <stop stop-color="#484e5e"/><stop offset=".5" stop-color="#2c303b"/><stop offset="1" stop-color="#1a1c24"/>
+          </linearGradient>
+          <linearGradient id="stand" x1="0" y1="0" x2="0" y2="1">
+            <stop stop-color="#8b95a7"/><stop offset=".4" stop-color="#cfd6e2"/><stop offset="1" stop-color="#9aa4b6"/>
+          </linearGradient>
+          <linearGradient id="wall" x1="0" y1="0" x2="1" y2="1">
+            <stop stop-color="#162033"/><stop offset=".55" stop-color="#1c273d"/><stop offset="1" stop-color="#141c2c"/>
+          </linearGradient>
+          <linearGradient id="winCard" x1="0" y1="0" x2=".2" y2="1">
+            <stop stop-color="#ffffff"/><stop offset="1" stop-color="#f1f5fb"/>
+          </linearGradient>
+          <linearGradient id="winCardTeal" x1="0" y1="0" x2=".2" y2="1">
+            <stop stop-color="#ffffff"/><stop offset="1" stop-color="#eef9f7"/>
+          </linearGradient>
+          <linearGradient id="winCardAmber" x1="0" y1="0" x2=".2" y2="1">
+            <stop stop-color="#ffffff"/><stop offset="1" stop-color="#fdf6ec"/>
+          </linearGradient>
+          <linearGradient id="sheen" x1="0" y1="0" x2=".8" y2="1">
+            <stop stop-color="#ffffff" stop-opacity=".18"/><stop offset=".55" stop-color="#ffffff" stop-opacity="0"/>
+          </linearGradient>
+          <clipPath id="screenClip">
+            <rect x="67" y="25" width="206" height="100" rx="7"/>
+          </clipPath>
+          <filter id="lift" x="-30%" y="-40%" width="160%" height="190%" color-interpolation-filters="sRGB">
+            <feDropShadow dx="0" dy="3" stdDeviation="3" flood-color="#121826" flood-opacity=".22"/>
+            <feDropShadow dx="0" dy="9" stdDeviation="6" flood-color="#121826" flood-opacity=".12"/>
+          </filter>
+          <filter id="winShadow" x="-35%" y="-35%" width="170%" height="170%" color-interpolation-filters="sRGB">
+            <feDropShadow dx="0" dy="2.5" stdDeviation="2.5" flood-color="#09101f" flood-opacity=".35"/>
+          </filter>
+        </defs>
+
+        <!-- Studio dot-grid halo -->
+        <path fill="url(#grid)" d="M0 0h340v168H0z" mask="url(#halo)" opacity=".24"/>
+
+        <!-- Outer alignment frame brackets -->
+        <g class="finder" stroke="currentColor" stroke-width="2.4" stroke-linecap="round">
+          <path d="M27 52V40q0-6 6-6h12m250 0h12q6 0 6 6v12M27 110v12q0 6 6 6h12m250 0h12q6 0 6-6v-12"/>
+          <path d="M19 81h13m276 0h13M170 6v8" stroke-width="1.5"/>
+        </g>
+
+        <!-- Ground shadow -->
+        <ellipse cx="170" cy="156" rx="72" ry="5.5" fill="#101522" opacity=".16"/>
+
+        <!-- Monitor stand & display body -->
+        <g id="display" filter="url(#lift)">
+          <!-- Neck & weighted base -->
+          <path d="M155 132h30l4 18h-38z" fill="url(#stand)" stroke="#5b6475" stroke-width="1"/>
+          <rect x="131" y="148" width="78" height="6.5" rx="3.2" fill="url(#bezel)" stroke="#5b6475" stroke-width="1"/>
+          <path d="M135 149.5h70" stroke="#ffffff" stroke-opacity=".65" stroke-width="1" stroke-linecap="round"/>
+
+          <!-- Outer aluminum chassis -->
+          <rect class="chassis" x="58" y="16" width="224" height="118" rx="13" fill="url(#bezel)" stroke="#4c5568" stroke-width="1.5"/>
+          <rect x="59.5" y="17.5" width="221" height="115" rx="11.5" stroke="#ffffff" stroke-opacity=".62" stroke-width="1"/>
+          <!-- Dark glass inner frame -->
+          <rect x="64" y="22" width="212" height="106" rx="9" fill="#0f1522"/>
+
+          <!-- Live screen contents -->
+          <g clip-path="url(#screenClip)">
+            <rect x="67" y="25" width="206" height="100" fill="url(#wall)"/>
+            <!-- Subtle ambient screen radial tint -->
+            <circle cx="115" cy="48" r="78" fill="#2f6feb" opacity=".14"/>
+            <circle cx="242" cy="104" r="64" fill="#0f9d8e" opacity=".13"/>
+
+            <!-- Taskbar strip -->
+            <rect x="67" y="117" width="206" height="8" fill="#0b101b" opacity=".88"/>
+            <g opacity=".72">
+              <rect x="155" y="119.5" width="6" height="3" rx="1" fill="#5b9bff"/>
+              <rect x="164" y="119.5" width="6" height="3" rx="1" fill="#32b8a8"/>
+              <rect x="173" y="119.5" width="6" height="3" rx="1" fill="#f0a84e"/>
+              <rect x="182" y="119.5" width="4" height="3" rx="1" fill="#9ba6bc"/>
+            </g>
+
+            <!-- Zone target outlines (WindowSplit 3-zone overlay) -->
+            <g id="zones">
+              <!-- Zone 1: Left wide (Blue) -->
+              <g class="zone z1">
+                <rect class="zfill" x="72" y="30" width="115" height="82" rx="5.5" fill="#3b82f6" fill-opacity=".16" stroke="#5b9bff" stroke-width="1.35" stroke-dasharray="3.5 2.5"/>
+                <rect class="zring" x="72" y="30" width="115" height="82" rx="5.5" stroke="#85b8ff" stroke-width="2" opacity="0"/>
+                <rect x="121.5" y="63" width="16" height="16" rx="4.5" fill="#2f6feb" opacity=".9"/>
+                <path d="M128 68.5l2-1.2v7.4" stroke="#fff" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+              </g>
+              <!-- Zone 2: Top-right (Teal) -->
+              <g class="zone z2">
+                <rect class="zfill" x="192" y="30" width="76" height="38.5" rx="5.5" fill="#0f9d8e" fill-opacity=".17" stroke="#32c7b6" stroke-width="1.35" stroke-dasharray="3.5 2.5"/>
+                <rect class="zring" x="192" y="30" width="76" height="38.5" rx="5.5" stroke="#75e3d6" stroke-width="2" opacity="0"/>
+                <rect x="222" y="41.2" width="16" height="16" rx="4.5" fill="#0b7d70" opacity=".9"/>
+                <path d="M227.6 47.4c0-1.1.9-1.9 2.3-1.9 1.3 0 2.2.7 2.2 1.8 0 .9-.5 1.5-1.6 2.3l-2.9 2.1h4.6" stroke="#fff" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"/>
+              </g>
+              <!-- Zone 3: Bottom-right (Amber) -->
+              <g class="zone z3">
+                <rect class="zfill" x="192" y="73.5" width="76" height="38.5" rx="5.5" fill="#d97706" fill-opacity=".17" stroke="#f0a84e" stroke-width="1.35" stroke-dasharray="3.5 2.5"/>
+                <rect class="zring" x="192" y="73.5" width="76" height="38.5" rx="5.5" stroke="#fcd08d" stroke-width="2" opacity="0"/>
+                <rect x="222" y="84.7" width="16" height="16" rx="4.5" fill="#a85a0a" opacity=".9"/>
+                <path d="M227.8 90.3c.3-.8 1.1-1.3 2.1-1.3 1.2 0 2.1.6 2.1 1.6 0 .8-.6 1.4-1.5 1.5 1 .2 1.7.8 1.7 1.7 0 1.1-1 1.8-2.3 1.8-1.1 0-1.9-.5-2.2-1.3" stroke="#fff" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"/>
+              </g>
+            </g>
+
+            <!-- Snap alignment guide lines -->
+            <g class="guides">
+              <line x1="189.5" y1="27" x2="189.5" y2="115" stroke="#60a5fa" stroke-width="1.2"/>
+              <line x1="190" y1="71" x2="271" y2="71" stroke="#34d399" stroke-width="1.2"/>
+              <circle cx="189.5" cy="71" r="2.8" fill="#ffffff"/>
+            </g>
+
+            <!-- Animated floating mini windows that snap cleanly into zones 1, 2, 3 -->
+            <g class="win w1" filter="url(#winShadow)">
+              <rect x="74" y="32" width="111" height="78" rx="4.5" fill="url(#winCard)" stroke="#2f6feb" stroke-width="1.2"/>
+              <path d="M74 36.5a4.5 4.5 0 0 1 4.5-4.5h102a4.5 4.5 0 0 1 4.5 4.5V43H74z" fill="#e6eefc"/>
+              <circle cx="80.5" cy="37.5" r="1.6" fill="#2f6feb"/>
+              <circle cx="85.8" cy="37.5" r="1.6" fill="#7aa9f7"/>
+              <circle cx="91.1" cy="37.5" r="1.6" fill="#b7d0fb"/>
+              <rect x="164" y="35.3" width="15" height="4.4" rx="2.2" fill="#2f6feb" opacity=".88"/>
+              <!-- Code / editor content lines -->
+              <rect x="81" y="50" width="22" height="52" rx="2.5" fill="#e9eff9"/>
+              <rect x="85" y="55" width="14" height="3" rx="1.5" fill="#9fb5d9"/>
+              <rect x="85" y="61" width="11" height="3" rx="1.5" fill="#bfd0ea"/>
+              <rect x="85" y="67" width="14" height="3" rx="1.5" fill="#2f6feb" opacity=".75"/>
+              <rect x="85" y="73" width="10" height="3" rx="1.5" fill="#bfd0ea"/>
+              <rect x="109" y="51" width="44" height="4" rx="2" fill="#2f6feb" opacity=".85"/>
+              <rect x="109" y="59" width="66" height="3.5" rx="1.7" fill="#c5d2e6"/>
+              <rect x="109" y="66" width="54" height="3.5" rx="1.7" fill="#d5dfee"/>
+              <rect x="109" y="74" width="68" height="27" rx="3.5" fill="#eef4fe" stroke="#cdddf9" stroke-width=".9"/>
+              <rect x="115" y="81" width="28" height="3.5" rx="1.7" fill="#5b9bff"/>
+              <rect x="115" y="88" width="46" height="3" rx="1.5" fill="#b4c8ea"/>
+              <rect x="115" y="94" width="36" height="3" rx="1.5" fill="#c6d6ef"/>
+            </g>
+
+            <g class="win w2" filter="url(#winShadow)">
+              <rect x="194" y="32" width="72" height="34.5" rx="4.5" fill="url(#winCardTeal)" stroke="#0b7d70" stroke-width="1.2"/>
+              <path d="M194 36.5a4.5 4.5 0 0 1 4.5-4.5h63a4.5 4.5 0 0 1 4.5 4.5V41h-72z" fill="#ddf3ef"/>
+              <circle cx="200" cy="36.5" r="1.4" fill="#0b7d70"/>
+              <circle cx="204.8" cy="36.5" r="1.4" fill="#55bcae"/>
+              <rect x="249" y="34.6" width="12" height="3.8" rx="1.9" fill="#0b7d70" opacity=".85"/>
+              <!-- Notes / chart wireframe -->
+              <rect x="200" y="46" width="26" height="3.5" rx="1.7" fill="#0f9d8e" opacity=".85"/>
+              <rect x="200" y="52.5" width="42" height="3" rx="1.5" fill="#b8ddd7"/>
+              <rect x="200" y="58" width="32" height="3" rx="1.5" fill="#cde6e2"/>
+              <rect x="248" y="46" width="12" height="15" rx="2.5" fill="#c7ece6"/>
+            </g>
+
+            <g class="win w3" filter="url(#winShadow)">
+              <rect x="194" y="75.5" width="72" height="34.5" rx="4.5" fill="url(#winCardAmber)" stroke="#a85a0a" stroke-width="1.2"/>
+              <path d="M194 80a4.5 4.5 0 0 1 4.5-4.5h63a4.5 4.5 0 0 1 4.5 4.5v4.5h-72z" fill="#fbead4"/>
+              <circle cx="200" cy="80" r="1.4" fill="#a85a0a"/>
+              <circle cx="204.8" cy="80" r="1.4" fill="#e59a45"/>
+              <rect x="249" y="78.1" width="12" height="3.8" rx="1.9" fill="#a85a0a" opacity=".85"/>
+              <!-- Preview bars -->
+              <rect x="200" y="89.5" width="16" height="15" rx="2.5" fill="#f7d8b0"/>
+              <rect x="221" y="90.5" width="36" height="3.5" rx="1.7" fill="#d97706" opacity=".82"/>
+              <rect x="221" y="96.5" width="28" height="3" rx="1.5" fill="#e6c69e"/>
+              <rect x="221" y="102" width="20" height="3" rx="1.5" fill="#eed6b8"/>
+            </g>
+
+            <!-- Subtle glass diagonal sheen -->
+            <path d="M67 25h112L122 125H67z" fill="url(#sheen)" pointer-events="none"/>
+          </g>
+
+          <!-- Status badge (appears on done / error) -->
+          <g id="badge">
+            <circle cx="272" cy="124" r="19" fill="currentColor" stroke="var(--bg)" stroke-width="3"/>
+            <path class="check" d="m264 124 5 5 11-12"/>
+            <path class="bang" d="M272 115v10m0 6v.1"/>
+          </g>
+        </g>
+
+        <!-- Twinkling 4-point accent glints -->
+        <g class="glint" fill="currentColor">
+          <path d="M296 22c1 6.5 2 7.5 8.5 8.5-6.5 1-7.5 2-8.5 8.5-1-6.5-2-7.5-8.5-8.5 6.5-1 7.5-2 8.5-8.5"/>
+          <path d="M44 102c1 5 2 6 7 7-5 1-6 2-7 7-1-5-2-6-7-7 5-1 6-2 7-7"/>
+          <path d="M46 21c.8 4.2 1.6 5 5.8 5.8-4.2.8-5 1.6-5.8 5.8-.8-4.2-1.6-5-5.8-5.8 4.2-.8 5-1.6 5.8-5.8"/>
+        </g>
+      </svg>
+    </div>
+
+    <section id="start">
+      <div id="headline"><h1 id="brand"></h1><span class="pill" id="version" dir="ltr"></span></div>
+      <p id="subtitle"></p>
+      <div id="choices">
+        <button id="autostart" role="switch">
+          <svg viewBox="0 0 24 24" aria-hidden="true" class="windows"><path d="M3 4.5 10.8 3.4v7.7H3zM12.7 3.2 21 2v9.1h-8.3zM3 13h7.8v7.6L3 19.5zM12.7 13H21v9l-8.3-1.2z"/></svg>
+          <span></span><i></i>
+        </button>
+        <button id="desktop" role="switch">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2.5" y="4" width="19" height="13" rx="2"/><path d="M12 17v3M8 20h8"/></svg>
+          <span></span><i></i>
+        </button>
+      </div>
+    </section>
+
+    <section id="message" hidden>
+      <div id="notice" tabindex="-1">
+        <span id="label" class="pill" dir="ltr"></span>
+        <h1 id="title"></h1>
+        <p id="description"></p>
+      </div>
+      <div id="progress" hidden>
+        <div id="bar" role="progressbar" aria-valuemin="0" aria-valuemax="3"><i></i></div>
+        <ol id="phases"><li></li><li></li><li></li></ol>
+      </div>
+    </section>
+
+    <div id="actions">
+      <button id="primary"><span></span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12h15m-6-6 6 6-6 6"/></svg></button>
+      <button id="secondary"></button>
+    </div>
+    <footer id="meta">
+      <span id="destination" dir="ltr">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 18V6q0-2 2-2h6l3 3h7q2 0 2 2v9q0 2-2 2H4q-2 0-2-2Z"/><path d="M2 10h20"/></svg>
+        <span id="destPath">%LocalAppData%\Programs\WindowSplit</span>
+      </span>
+      <button id="licenseLink">GPL-3.0<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg></button>
+    </footer>
+  </main>
+
+  <section id="license" hidden>
+    <h1><span id="licenseTitle"></span><span class="pill" dir="ltr">GPL-3.0-only</span></h1>
+    <pre id="terms" lang="en" tabindex="0" aria-labelledby="licenseTitle"></pre>
+    <button id="back"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 12H5m6-6-6 6 6 6"/></svg><span></span></button>
+  </section>
+</div>
+<script nonce="__NONCE__">__SCRIPT__</script>
+</body>
+</html>

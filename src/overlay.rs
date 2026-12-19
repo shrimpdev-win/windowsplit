@@ -5,7 +5,7 @@
 
 use crate::win::{hwnd, wide, H, R};
 use std::cell::RefCell;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use windows_sys::Win32::Foundation::{HINSTANCE, HWND, POINT, RECT, SIZE};
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
@@ -23,14 +23,25 @@ const COLORS: [[u8; 3]; 8] = [
     [0x6E, 0x8B, 0x1F],
     [0xB5, 0x56, 0x2E],
 ];
+// Keep these in sync with the editor's INKS, including the high-contrast hot chip.
+const INKS: [[u8; 3]; 8] = [
+    [0x2F, 0x6F, 0xEB],
+    [0x0B, 0x7D, 0x70],
+    [0xA8, 0x5A, 0x0A],
+    [0x7D, 0x55, 0xE6],
+    [0xC0, 0x35, 0x6D],
+    [0x08, 0x78, 0xA3],
+    [0x5A, 0x73, 0x18],
+    [0xB5, 0x56, 0x2E],
+];
 /// 채움 불투명도: 일반은 뒤 창이 비쳐 보이게 옅게, 강조는 한눈에 구분되게 진하게.
 const FILL_ALPHA: u8 = 70;
-const FILL_ALPHA_HOT: u8 = 130;
+const FILL_ALPHA_HOT: u8 = 150;
 /// 테두리 두께(96 DPI 기준 px). 일반은 영역 색, 강조는 흰색, 둘 다 불투명.
 const BORDER_PX: i32 = 2;
 const BORDER_HOT_PX: i32 = 3;
 /// 강조 영역 흰 테두리 바깥에 두르는 영역 색 실선 두께.
-const HOT_RING_PX: i32 = 1;
+const HOT_RING_PX: i32 = 2;
 const WHITE: u32 = 0xFFFF_FFFF;
 /// 영역을 각 변에서 안으로 들여 그리는 폭. 설정 간격이 0이어도 영역 사이에 8px 틈이 보인다(맞춤 판정은 main.rs, 그대로).
 const GUTTER: i32 = 4;
@@ -38,33 +49,41 @@ const GUTTER: i32 = 4;
 const RADIUS: i32 = 8;
 /// 번호·앱 이름 뒤 받침 칩: 반투명 어두운 색. 밝은 창 위에서도 흰 글자가 읽힌다.
 const CHIP: [u8; 3] = [16, 20, 28];
-const CHIP_ALPHA: u8 = 200;
-const CHIP_RADIUS: i32 = 10;
+const CHIP_ALPHA: u8 = 216;
+const CHIP_RADIUS: i32 = 8;
 /// 칩 안쪽 여백(가로, 세로). 작은 영역에서는 줄어든다.
 const CHIP_PAD: (i32, i32) = (20, 14);
 /// 칩을 그릴 자리도 없는 아주 작은 영역에서만 글자 둘레에 두르는 어두운 색.
 const OUTLINE: [u8; 3] = [16, 24, 40];
 
 #[derive(Clone, PartialEq)]
-struct View {
+struct Scene {
     work: R,
     zones: Vec<R>, // 오버레이 창 기준 좌표
     labels: Vec<String>,
     hot: Option<usize>,
 }
 
-static VIEW: Mutex<Option<View>> = Mutex::new(None);
+// DPI is part of the requested view even when the work area hasn't moved.
+#[derive(PartialEq)]
+struct View {
+    scene: Scene,
+    dpi: u32,
+}
+
+static VIEW: Mutex<Option<Arc<View>>> = Mutex::new(None);
 
 /// 지금 보이는 내용. 다른 곳에서 패닉이 나 잠금이 중독돼도 계속 쓴다(값은 늘 온전한 View다).
-fn view() -> MutexGuard<'static, Option<View>> {
+fn view() -> MutexGuard<'static, Option<Arc<View>>> {
     VIEW.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// 지금 창에 올라가 있는 그림. 숨길 때 버린다(모니터 크기 비트맵을 계속 들고 있지 않게).
 struct Painted {
-    view: View,
+    view: Scene,
     dpi: u32,
     frame: Frame,
+    text: TextCache,
 }
 
 thread_local! {
@@ -101,7 +120,7 @@ pub fn create(inst: HINSTANCE) -> H {
 
 /// 오버레이를 `work` 위에 띄우고 영역을 그린다. 내용이 같으면 아무것도 하지 않는다.
 pub fn show(h: H, work: &R, zones: &[R], labels: Vec<String>, hot: Option<usize>) {
-    let view = View {
+    let scene = Scene {
         work: *work,
         zones: zones
             .iter()
@@ -115,19 +134,20 @@ pub fn show(h: H, work: &R, zones: &[R], labels: Vec<String>, hot: Option<usize>
         labels,
         hot,
     };
+    let next = View {
+        scene,
+        dpi: unsafe { monitor_dpi(work) },
+    };
     {
-        let mut cur = self::view();
-        if cur.as_ref() == Some(&view) {
+        let mut cur = view();
+        if cur.as_deref() == Some(&next) {
             return;
         }
-        *cur = Some(view.clone());
+        *cur = Some(Arc::new(next));
     }
-    let drawn = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
-        present(hwnd(h), &view)
-    }));
+    let drawn =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { present(hwnd(h)) }));
     if let Err(panic) = drawn {
-        // 그리다 만 상태가 "이미 보이는 내용"으로 남아 다음 그리기를 막지 않게 모두 비우고 숨긴 뒤 다시 던진다
-        // (주 창 처리기가 받아서 기록한다).
         hide(h);
         std::panic::resume_unwind(panic);
     }
@@ -135,44 +155,61 @@ pub fn show(h: H, work: &R, zones: &[R], labels: Vec<String>, hot: Option<usize>
 
 pub fn hide(h: H) {
     view().take();
-    // "보이는 내용"이 비어 있어도 늘 숨긴다. 그리는 도중 다시 불리는 등으로 상태와 창이 어긋났어도 창이 남지 않게
-    // (이미 숨은 창이면 비용이 거의 없다).
-    unsafe { ShowWindow(hwnd(h), SW_HIDE) };
-    // 그리는 도중 다시 불린 경우(창 메시지 재진입)에는 버리지 않는다. 남은 그림은 창에 올라간 내용과 같으므로 다음 show에 그대로 써도 맞다.
-    PAINTED.with(|p| p.try_borrow_mut().map(|mut p| p.take()).ok());
+    unsafe { present(hwnd(h)) };
 }
 
-/// 메모리에 다 그린 뒤 창 내용·위치·크기를 한 번에 바꾸고 보여준다(이전 그림이 잠깐 보이는 일이 없다).
-unsafe fn present(h: HWND, v: &View) {
-    let dpi = monitor_dpi(&v.work);
+fn current(request: &Arc<View>) -> bool {
+    view().as_ref().is_some_and(|v| Arc::ptr_eq(v, request))
+}
+
+// Only the outermost request touches the DIB and HWND. Win32 can synchronously call
+// show/hide during upload or positioning, so drain the latest request before returning.
+unsafe fn present(h: HWND) {
     PAINTED.with(|cell| {
-        // 재진입으로 이미 그리는 중이면 이번 요청은 건너뛴다(RefCell 이중 대여 패닉 방지).
         let Ok(mut cell) = cell.try_borrow_mut() else {
             return;
         };
-        let Some(dirty) = repaint(&mut cell, v, dpi) else {
-            return;
-        };
-        let Some(p) = cell.as_ref() else { return };
-        if !upload(h, p, &dirty) {
-            // 창이 그림을 받지 않았다(메모리 부족 등). 예전 그림을 보이지 않게 숨기고 상태를 비워,
-            // 다음 show가 "같은 내용"으로 건너뛰지 않고 처음부터 그리게 한다.
-            *cell = None;
-            view().take();
-            ShowWindow(h, SW_HIDE);
-            return;
-        }
-        // 그리는 사이에 hide가 불렸으면(재진입) 다시 보이게 하지 않는다.
-        if view().is_some() {
-            SetWindowPos(
-                h,
-                HWND_TOPMOST,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
-            );
+        loop {
+            let next = view().clone();
+            let Some(request) = next else {
+                *cell = None;
+                ShowWindow(h, SW_HIDE);
+                if view().is_none() {
+                    break;
+                }
+                continue;
+            };
+            let uploaded = match repaint(&mut cell, &request.scene, request.dpi) {
+                Repaint::Redrawn(dirty) => cell.as_ref().is_some_and(|p| upload(h, p, &dirty)),
+                Repaint::Unchanged => true,
+                Repaint::Failed => false,
+            };
+            let shown = uploaded
+                && (!current(&request)
+                    || SetWindowPos(
+                        h,
+                        HWND_TOPMOST,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                    ) != 0);
+            if !shown {
+                *cell = None;
+                {
+                    let mut wanted = view();
+                    if wanted.as_ref().is_some_and(|v| Arc::ptr_eq(v, &request)) {
+                        wanted.take();
+                    }
+                }
+                ShowWindow(h, SW_HIDE);
+                if view().is_none() {
+                    break;
+                }
+            } else if current(&request) {
+                break;
+            }
         }
     });
 }
@@ -217,56 +254,100 @@ unsafe fn upload(h: HWND, p: &Painted, dirty: &R) -> bool {
 
 /// `cell`의 그림을 `v`에 맞게 고치고, 다시 그린 범위를 돌려준다.
 /// 자리·영역·이름·배율이 그대로고 강조만 바뀌었으면 바뀐 두 영역 범위만 다시 그린다.
-unsafe fn repaint(cell: &mut Option<Painted>, v: &View, dpi: u32) -> Option<R> {
+#[derive(Debug, PartialEq)]
+enum Repaint {
+    Redrawn(R),
+    Unchanged,
+    Failed,
+}
+
+#[cfg(test)]
+impl Repaint {
+    fn unwrap(self) -> R {
+        match self {
+            Self::Redrawn(dirty) => dirty,
+            other => panic!("Expected a redraw, got {other:?}"),
+        }
+    }
+}
+
+fn union(a: R, b: R) -> R {
+    R {
+        l: a.l.min(b.l),
+        t: a.t.min(b.t),
+        r: a.r.max(b.r),
+        b: a.b.max(b.b),
+    }
+}
+
+fn area(r: R) -> i64 {
+    i64::from(r.w()) * i64::from(r.h())
+}
+
+unsafe fn repaint(cell: &mut Option<Painted>, v: &Scene, dpi: u32) -> Repaint {
     let same = |p: &Painted| {
         p.dpi == dpi
             && p.view.work == v.work
             && p.view.zones == v.zones
             && p.view.labels == v.labels
     };
-    let dirty = match cell.as_mut() {
-        Some(p) if same(p) => {
-            let old = p.view.hot;
+    if let Some(p) = cell.as_mut().filter(|p| same(p)) {
+        let old = p.view.hot;
+        if old == v.hot {
+            return Repaint::Unchanged;
+        }
+        let mut regions = [old, v.hot]
+            .into_iter()
+            .flatten()
+            .filter_map(|i| v.zones.get(i))
+            .map(|z| clip(z, p.frame.w, p.frame.h))
+            .filter(|z| !empty(z));
+        let Some(first) = regions.next() else {
             p.view.hot = v.hot;
-            [old, v.hot]
-                .into_iter()
-                .filter(|_| old != v.hot)
-                .flatten()
-                .filter_map(|i| v.zones.get(i))
-                .map(|z| clip(z, p.frame.w, p.frame.h))
-                .reduce(|a, b| R {
-                    l: a.l.min(b.l),
-                    t: a.t.min(b.t),
-                    r: a.r.max(b.r),
-                    b: a.b.max(b.b),
-                })?
+            return Repaint::Unchanged;
+        };
+        let second = regions.next();
+        let dirty = second.map_or(first, |r| union(first, r));
+        // Render distant zones separately but still upload the finished frame atomically.
+        let ok = match second {
+            Some(b) if area(dirty) > area(first) + area(b) => draw(p, v, &first) && draw(p, v, &b),
+            _ => draw(p, v, &dirty),
+        };
+        if !ok {
+            *cell = None;
+            return Repaint::Failed;
         }
-        _ => {
-            let (w, h) = (v.work.w(), v.work.h());
-            // 크기가 같으면 비트맵을 다시 만들지 않고 지워서 쓴다.
-            let frame = match cell.take() {
-                Some(mut p) if p.frame.w == w && p.frame.h == h => {
-                    p.frame.pixels().fill(0);
-                    p.frame
-                }
-                _ => Frame::new(w, h)?,
-            };
-            *cell = Some(Painted {
-                view: v.clone(),
-                dpi,
-                frame,
-            });
-            R {
-                l: 0,
-                t: 0,
-                r: w,
-                b: h,
-            }
-        }
+        p.view.hot = v.hot;
+        return Repaint::Redrawn(dirty);
+    }
+    let (w, h) = (v.work.w(), v.work.h());
+    if let Some(p) = cell.as_mut().filter(|p| (p.frame.w, p.frame.h) == (w, h)) {
+        p.view.clone_from(v);
+        p.dpi = dpi;
+    } else {
+        *cell = None;
+        let Some(frame) = Frame::new(w, h) else {
+            return Repaint::Failed;
+        };
+        *cell = Some(Painted {
+            view: v.clone(),
+            dpi,
+            frame,
+            text: TextCache::default(),
+        });
+    }
+    let dirty = R {
+        l: 0,
+        t: 0,
+        r: w,
+        b: h,
     };
-    let p = cell.as_mut()?;
-    draw(&mut p.frame, v, dpi, &dirty);
-    Some(dirty)
+    if cell.as_mut().is_some_and(|p| draw(p, v, &dirty)) {
+        Repaint::Redrawn(dirty)
+    } else {
+        *cell = None;
+        Repaint::Failed
+    }
 }
 
 /// `work`가 있는 모니터의 배율(DPI). 창을 옮기기 전에 그리므로 창이 아니라 모니터에서 읽는다.
@@ -300,7 +381,7 @@ struct Frame {
 
 impl Frame {
     unsafe fn new(w: i32, h: i32) -> Option<Frame> {
-        if w <= 0 || h <= 0 {
+        if w <= 0 || h <= 0 || w.checked_mul(h).is_none() {
             return None;
         }
         let mut bi: BITMAPINFO = std::mem::zeroed();
@@ -316,11 +397,19 @@ impl Frame {
         let mut bits = std::ptr::null_mut();
         let bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
         if bmp.is_null() || bits.is_null() {
+            if !bmp.is_null() {
+                DeleteObject(bmp);
+            }
             DeleteDC(dc);
             return None;
         }
         // 새 DIB는 0(완전 투명)으로 채워져 있다.
         let old = SelectObject(dc, bmp);
+        if old.is_null() {
+            DeleteObject(bmp);
+            DeleteDC(dc);
+            return None;
+        }
         Some(Frame {
             dc,
             bmp,
@@ -329,6 +418,10 @@ impl Frame {
             w,
             h,
         })
+    }
+
+    fn pixels_ref(&self) -> &[u32] {
+        unsafe { std::slice::from_raw_parts(self.bits, (self.w * self.h) as usize) }
     }
 
     fn pixels(&mut self) -> &mut [u32] {
@@ -348,6 +441,10 @@ impl Drop for Frame {
 
 fn scale(px: i32, dpi: u32) -> i32 {
     px * dpi as i32 / 96
+}
+
+fn stroke(px: i32, dpi: u32) -> i32 {
+    ((px * dpi as i32 + 48) / 96).max(1)
 }
 
 /// 알파를 미리 곱한 BGRA 픽셀.
@@ -482,20 +579,87 @@ fn layout(z: &R, dpi: u32, has_label: bool) -> Layout {
     }
 }
 
-unsafe fn font(px: i32, weight: i32) -> HFONT {
-    let face = wide("Segoe UI");
-    // 4 = ANTIALIASED_QUALITY(회색조). ClearType는 색 번짐이 생기고, 글자 덮임 정도를 한 채널로 읽을 수 없다.
-    CreateFontW(-px, 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, 4, 0, face.as_ptr())
+struct Font(HFONT);
+
+impl Drop for Font {
+    fn drop(&mut self) {
+        unsafe { DeleteObject(self.0) };
+    }
 }
 
-/// 글자 한 줄의 너비(px).
-unsafe fn text_width(dc: HDC, font: HFONT, s: &str) -> i32 {
+#[derive(Default)]
+struct TextCache {
+    fonts: Vec<(i32, i32, Font)>,
+    mask: Option<Frame>,
+}
+
+impl TextCache {
+    unsafe fn font(&mut self, px: i32, weight: i32) -> Option<HFONT> {
+        if let Some((_, _, font)) = self
+            .fonts
+            .iter()
+            .find(|(size, w, _)| (*size, *w) == (px, weight))
+        {
+            return Some(font.0);
+        }
+        // Grayscale AA, never subpixel ClearType, since the mask reads one channel.
+        let handle = CreateFontW(
+            -px,
+            0,
+            0,
+            0,
+            weight,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            4,
+            0,
+            windows_sys::w!("Segoe UI"),
+        );
+        if handle.is_null() {
+            return None;
+        }
+        self.fonts.push((px, weight, Font(handle)));
+        Some(handle)
+    }
+
+    unsafe fn scratch(&mut self, w: i32, h: i32) -> Option<&mut Frame> {
+        if self.mask.as_ref().is_none_or(|m| m.w < w || m.h < h) {
+            let (mw, mh) = self
+                .mask
+                .as_ref()
+                .map_or((w, h), |m| (m.w.max(w), m.h.max(h)));
+            self.mask = Some(Frame::new(mw, mh)?);
+        }
+        let mask = self.mask.as_mut()?;
+        let stride = mask.w;
+        paint(
+            mask.pixels(),
+            stride,
+            &R {
+                l: 0,
+                t: 0,
+                r: w,
+                b: h,
+            },
+            0,
+        );
+        Some(mask)
+    }
+}
+
+unsafe fn text_width(dc: HDC, font: HFONT, s: &[u16]) -> Option<i32> {
     let old = SelectObject(dc, font);
-    let s: Vec<u16> = s.encode_utf16().collect();
+    if old.is_null() {
+        return None;
+    }
     let mut size = SIZE { cx: 0, cy: 0 };
-    GetTextExtentPoint32W(dc, s.as_ptr(), s.len() as i32, &mut size);
+    let ok = GetTextExtentPoint32W(dc, s.as_ptr(), s.len() as i32, &mut size);
     SelectObject(dc, old);
-    size.cx
+    (ok != 0).then_some(size.cx)
 }
 
 /// `r` 안을 한 색으로 채운다.
@@ -554,230 +718,288 @@ fn cover(r: &R, rad: i32, x: i32, y: i32) -> u32 {
     ((rad - d + 0.5).clamp(0.0, 1.0) * 255.0).round() as u32
 }
 
-/// 테두리 `bw`를 두른 둥근 사각형 `r`을 `clip` 안에서만 그린다. 픽셀마다 `put(바탕, 바깥 덮임, 안쪽 덮임)`으로
-/// 새 값을 정한다(테두리 = 바깥 − 안쪽). 모서리 네 칸만 하나씩 계산하고 나머지 줄은 같은 값이 이어진다.
-fn rrect(
-    px: &mut [u32],
-    stride: i32,
-    clip: &R,
-    r: &R,
-    rad: i32,
-    bw: i32,
-    put: impl Fn(u32, u32, u32) -> u32,
-) {
+#[derive(Clone, Copy)]
+enum Brush {
+    Body { border: u32, fill: u32 },
+    Ring(u32),
+    Chip([u8; 3], u8),
+}
+
+impl Brush {
+    fn corner(self, dst: u32, outer: u32, inner: u32) -> u32 {
+        match self {
+            Self::Body { border, fill } => {
+                mix(border, outer - inner, fill, inner, dst, 255 - outer)
+            }
+            Self::Ring(ink) => mix(ink, outer - inner, dst, 255 - outer + inner, 0, 0),
+            Self::Chip(color, alpha) => over(
+                dst,
+                premul(color, ((alpha as u32 * outer + 127) / 255) as u8),
+            ),
+        }
+    }
+}
+
+// Fill the straight spans in bulk. Only the two corner bands need coverage samples.
+fn rrect(px: &mut [u32], stride: i32, clip: &R, r: &R, rad: i32, bw: i32, brush: Brush) {
     let area = and(clip, r);
     if empty(&area) {
         return;
     }
     let rad = rad.min(r.w() / 2).min(r.h() / 2).max(0);
-    let bw = bw.max(0);
     let inner = inset(r, bw);
     let inner_rad = (rad - bw).max(0);
-    // 모서리 칸의 크기: 바깥 호와 안쪽 호(안쪽 사각형 모서리에서 inner_rad)를 모두 덮는다.
     let k = rad.max(bw);
+    let (edge, core) = match brush {
+        Brush::Body { border, fill } => (border, Some(fill)),
+        Brush::Ring(ink) => (ink, None),
+        Brush::Chip(c, a) => (0, Some(premul(c, a))),
+    };
     for y in area.t..area.b {
-        let band = y < r.t + k || y >= r.b - k;
-        let row_in = y >= inner.t && y < inner.b;
-        let row = (y * stride) as usize;
-        for x in area.l..area.r {
-            let (co, ci) = if band && (x < r.l + k || x >= r.r - k) {
-                (cover(r, rad, x, y), cover(&inner, inner_rad, x, y))
+        let row = &mut px[(y * stride) as usize..((y + 1) * stride) as usize];
+        let mut left = area.l;
+        let mut right = area.r;
+        if y < r.t + k || y >= r.b - k {
+            left = (r.l + k).clamp(area.l, area.r);
+            right = (r.r - k).clamp(left, area.r);
+            for x in (area.l..left).chain(right..area.r) {
+                let co = cover(r, rad, x, y);
+                let ci = cover(&inner, inner_rad, x, y).min(co);
+                let dst = &mut row[x as usize];
+                *dst = brush.corner(*dst, co, ci);
+            }
+        }
+        if left == right {
+            continue;
+        }
+        if y < inner.t || y >= inner.b || inner.l >= inner.r {
+            row[left as usize..right as usize].fill(edge);
+            continue;
+        }
+        let a = inner.l.clamp(left, right) as usize;
+        let b = inner.r.clamp(left, right) as usize;
+        row[left as usize..a].fill(edge);
+        row[b..right as usize].fill(edge);
+        if let Some(fill) = core {
+            if matches!(brush, Brush::Chip(_, 0..=254)) {
+                for dst in &mut row[a..b] {
+                    *dst = over(*dst, fill);
+                }
             } else {
-                (
-                    255,
-                    if row_in && x >= inner.l && x < inner.r {
-                        255
-                    } else {
-                        0
-                    },
-                )
-            };
-            let p = &mut px[row + x as usize];
-            *p = put(*p, co, ci.min(co));
+                row[a..b].fill(fill);
+            }
         }
     }
 }
 
-/// `dirty` 범위 안만 다시 그린다. 그 범위를 비운 뒤 앞 번호부터 차례로 쌓으므로 전체를 그린 것과 같다.
-unsafe fn draw(f: &mut Frame, v: &View, dpi: u32, dirty: &R) {
-    let w = f.w;
-    let dirty = clip(dirty, w, f.h);
+// Rebuild the dirty area from the bottom up, including intersecting rings of other zones.
+unsafe fn draw(p: &mut Painted, v: &Scene, dirty: &R) -> bool {
+    let (w, dpi) = (p.frame.w, p.dpi);
+    let dirty = clip(dirty, w, p.frame.h);
     if empty(&dirty) {
-        return;
+        return true;
     }
-    paint(f.pixels(), w, &dirty, 0);
+    paint(p.frame.pixels(), w, &dirty, 0);
     for (i, zone) in v.zones.iter().enumerate() {
         let shape = inset(zone, scale(GUTTER, dpi));
-        let area = and(&shape, &dirty);
-        if empty(&area) {
+        if empty(&shape) || empty(&and(zone, &dirty)) {
             continue;
         }
         let color = COLORS[i % COLORS.len()];
+        let ink = INKS[i % INKS.len()];
         let hot = v.hot == Some(i);
         if hot {
-            // 흰 테두리가 밝은 창 위에서도 보이게 바깥에 영역 색 실선을 한 겹 두른다(GUTTER 안쪽이라 영역 밖은 그대로).
-            let ring = scale(HOT_RING_PX, dpi).max(1);
+            let ring = stroke(HOT_RING_PX, dpi).min(scale(GUTTER, dpi));
             let outer = inset(&shape, -ring);
             rrect(
-                f.pixels(),
+                p.frame.pixels(),
                 w,
-                &and(&outer, &dirty),
+                &dirty,
                 &outer,
                 scale(RADIUS, dpi) + ring,
                 ring,
-                |d, co, ci| mix(premul(color, 255), co - ci, d, 255 - co + ci, 0, 0),
+                Brush::Ring(premul(ink, 255)),
             );
+        }
+        let area = and(&shape, &dirty);
+        if empty(&area) {
+            continue;
         }
         let (fill, border, bw) = if hot {
             (
                 premul(color, FILL_ALPHA_HOT),
                 WHITE,
-                scale(BORDER_HOT_PX, dpi).max(1),
+                stroke(BORDER_HOT_PX, dpi),
             )
         } else {
             (
                 premul(color, FILL_ALPHA),
-                premul(color, 255),
-                scale(BORDER_PX, dpi).max(1),
+                premul(ink, 255),
+                stroke(BORDER_PX, dpi),
             )
         };
-        // 영역끼리 겹치면 뒤 영역이 앞 영역을 가린다(덮인 만큼만, 모서리는 매끄럽게).
         rrect(
-            f.pixels(),
+            p.frame.pixels(),
             w,
             &area,
             &shape,
             scale(RADIUS, dpi),
             bw,
-            |d, co, ci| mix(border, co - ci, fill, ci, d, 255 - co),
+            Brush::Body { border, fill },
         );
         let label = v
             .labels
             .get(i)
             .map(String::as_str)
             .filter(|l| !l.is_empty());
-        caption(
-            f,
+        if caption(
+            p,
             &layout(zone, dpi, label.is_some()),
             &(i + 1).to_string(),
             label,
             &area,
-            dpi,
-        );
+            hot.then_some(ink),
+        )
+        .is_none()
+        {
+            return false;
+        }
     }
+    true
 }
 
 /// 번호와 앱 이름(있으면)을 받침 칩 위에 쓴다. `clip`(영역 ∩ 다시 그릴 범위) 밖은 건드리지 않는다.
 /// GDI 글자는 알파를 다루지 못하므로 따로 만든 검은 비트맵에 흰 글자로 써서 덮임 정도만 얻고, 그것으로 섞는다.
-unsafe fn caption(f: &mut Frame, lay: &Layout, num: &str, label: Option<&str>, clip: &R, dpi: u32) {
+unsafe fn caption(
+    p: &mut Painted,
+    lay: &Layout,
+    num: &str,
+    label: Option<&str>,
+    clip: &R,
+    chip_color: Option<[u8; 3]>,
+) -> Option<()> {
+    let f = &mut p.frame;
     let fw = f.w;
-    let num_font = font(lay.num_px, 700);
-    let label = label.zip(lay.label);
-    let label_font = label.map(|(_, (px, _))| font(px, 600));
+    if empty(&lay.num) {
+        return Some(());
+    }
+    let num_font = p.text.font(lay.num_px, 700)?;
+    let num = num.encode_utf16().collect::<Vec<_>>();
+    let mut tw = text_width(f.dc, num_font, &num)?;
+    let label = if let Some((s, (px, r))) = label.zip(lay.label) {
+        let font = p.text.font(px, 600)?;
+        let text = s.encode_utf16().collect::<Vec<_>>();
+        tw = tw.max(text_width(f.dc, font, &text)?);
+        Some((text, font, r))
+    } else {
+        None
+    };
     let chip = lay.chip.map(|c| {
-        // 칩은 글자 너비에 맞춘다(긴 이름은 말줄임표로 끝나므로 칸 너비가 최대).
-        let mut tw = text_width(f.dc, num_font, num);
-        if let (Some((s, _)), Some(lf)) = (label, label_font) {
-            tw = tw.max(text_width(f.dc, lf, s));
-        }
         let cw = tw.min(lay.num.w()) + 2 * lay.pad_x;
         let l = c.l + (c.w() - cw) / 2;
         R { l, r: l + cw, ..c }
     });
     if let Some(c) = chip {
-        let rad = scale(CHIP_RADIUS, dpi);
-        rrect(f.pixels(), fw, clip, &c, rad, 0, |d, co, _| {
-            over(
-                d,
-                premul(CHIP, ((CHIP_ALPHA as u32 * co + 127) / 255) as u8),
-            )
-        });
+        let (cc, ca) = chip_color.map_or((CHIP, CHIP_ALPHA), |c| (c, 255));
+        rrect(
+            f.pixels(),
+            fw,
+            clip,
+            &c,
+            scale(CHIP_RADIUS, p.dpi),
+            0,
+            Brush::Chip(cc, ca),
+        );
     }
 
-    // 칩이 없으면 어두운 둘레(빨강 채널)를 먼저 쓰고, 흰 글자(초록 채널)를 그 위에 쓴다.
+    // Center in the original text rect, but allocate and sample only the ink + AA fringe.
     let halo = if chip.is_none() {
         (lay.num_px / 16).max(1)
     } else {
         0
     };
+    let width = (tw + 4).min(lay.num.w());
+    let left = lay.num.l + (lay.num.w() - width) / 2;
     let text_r = R {
-        b: label.map_or(lay.num.b, |(_, (_, r))| r.b),
-        ..lay.num
+        l: left,
+        r: left + width,
+        t: lay.num.t,
+        b: label.as_ref().map_or(lay.num.b, |(_, _, r)| r.b),
     };
     let mr = inset(&text_r, -halo);
     let target = and(&mr, clip);
-    if !empty(&target) {
-        if let Some(mut mask) = Frame::new(mr.w(), mr.h()) {
-            let dc = mask.dc;
-            SetBkMode(dc, 1); // TRANSPARENT
-            let single = DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX;
-            let write = |s: &str, font: HFONT, r: &R, flags: u32| {
-                let old = SelectObject(dc, font);
-                let s = wide(s);
-                let offs: &[(i32, i32)] = if halo > 0 {
-                    &[
-                        (-halo, -halo),
-                        (halo, -halo),
-                        (-halo, halo),
-                        (halo, halo),
-                        (0, 0),
-                    ]
+    if empty(&target) {
+        return Some(());
+    }
+    let mask = p.text.scratch(mr.w(), mr.h())?;
+    let dc = mask.dc;
+    SetBkMode(dc, TRANSPARENT as i32);
+    let single = DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX;
+    let write = |s: &[u16], font: HFONT, r: &R, flags: u32| {
+        let old = SelectObject(dc, font);
+        if old.is_null() {
+            return None;
+        }
+        let offs: &[(i32, i32)] = if halo > 0 {
+            &[
+                (-halo, -halo),
+                (halo, -halo),
+                (-halo, halo),
+                (halo, halo),
+                (0, 0),
+            ]
+        } else {
+            &[(0, 0)]
+        };
+        for (n, (dx, dy)) in offs.iter().enumerate() {
+            SetTextColor(
+                dc,
+                if n + 1 == offs.len() {
+                    0x00FF_FFFF
                 } else {
-                    &[(0, 0)]
-                };
-                for (n, (dx, dy)) in offs.iter().enumerate() {
-                    // 마지막(제자리)만 흰색, 나머지는 둘레(빨강).
-                    SetTextColor(
-                        dc,
-                        if n + 1 == offs.len() {
-                            0x00FF_FFFF
-                        } else {
-                            0x0000_00FF
-                        },
-                    );
-                    let mut rc = RECT {
-                        left: r.l - mr.l + dx,
-                        top: r.t - mr.t + dy,
-                        right: r.r - mr.l + dx,
-                        bottom: r.b - mr.t + dy,
-                    };
-                    DrawTextW(dc, s.as_ptr(), -1, &mut rc, flags);
-                }
-                SelectObject(dc, old);
+                    0x0000_00FF
+                },
+            );
+            let mut rc = RECT {
+                left: r.l - mr.l + dx,
+                top: r.t - mr.t + dy,
+                right: r.r - mr.l + dx,
+                bottom: r.b - mr.t + dy,
             };
-            write(num, num_font, &lay.num, single);
-            if let (Some((s, (_, r))), Some(lf)) = (label, label_font) {
-                write(s, lf, &r, single | DT_END_ELLIPSIS);
+            DrawTextW(dc, s.as_ptr(), s.len() as i32, &mut rc, flags);
+        }
+        SelectObject(dc, old);
+        Some(())
+    };
+    write(&num, num_font, &lay.num, single)?;
+    if let Some((s, font, r)) = &label {
+        write(s, *font, r, single | DT_END_ELLIPSIS)?;
+    }
+    GdiFlush();
+    let mw = mask.w;
+    let m = mask.pixels_ref();
+    let px = f.pixels();
+    for y in target.t..target.b {
+        for x in target.l..target.r {
+            let mp = m[((y - mr.t) * mw + (x - mr.l)) as usize];
+            let t = mp >> 8 & 0xFF;
+            let o = (mp >> 16 & 0xFF).max(t);
+            if o == 0 {
+                continue;
             }
-            GdiFlush(); // 픽셀을 읽기 전에 밀린 GDI 그리기를 끝낸다.
-            let mw = mask.w;
-            let m = mask.pixels().to_vec();
-            let px = f.pixels();
-            for y in target.t..target.b {
-                for x in target.l..target.r {
-                    let mp = m[((y - mr.t) * mw + (x - mr.l)) as usize];
-                    let t = mp >> 8 & 0xFF;
-                    let o = (mp >> 16 & 0xFF).max(t);
-                    if o == 0 {
-                        continue;
-                    }
-                    let p = &mut px[(y * fw + x) as usize];
-                    if halo > 0 {
-                        *p = over(*p, premul(OUTLINE, o as u8));
-                    }
-                    *p = over(*p, t * 0x0101_0101);
-                }
+            let dst = &mut px[(y * fw + x) as usize];
+            if halo > 0 {
+                *dst = over(*dst, premul(OUTLINE, o as u8));
             }
+            *dst = over(*dst, t * 0x0101_0101);
         }
     }
-    DeleteObject(num_font);
-    if let Some(lf) = label_font {
-        DeleteObject(lf);
-    }
+    Some(())
 }
 
 #[cfg(test)]
 mod tests {
+    use super::Scene as View;
     use super::*;
 
     fn r(l: i32, t: i32, r: i32, b: i32) -> R {
@@ -876,6 +1098,63 @@ mod tests {
         }
     }
 
+    #[test]
+    fn zone_inks_match_the_editor() {
+        let js = include_str!("../ui/editor.js");
+        let inks = js.lines().find(|s| s.starts_with("const INKS = ")).unwrap();
+        let values: Vec<_> = inks.split('\'').skip(1).step_by(2).collect();
+        assert_eq!(
+            values,
+            INKS.map(|[r, g, b]| format!("#{r:02X}{g:02X}{b:02X}"))
+        );
+    }
+
+    #[test]
+    fn strokes_round_up_and_rings_stay_inside_the_gutter() {
+        for (dpi, normal, hot) in [(96, 2, 3), (120, 3, 4), (144, 3, 5), (192, 4, 6)] {
+            assert_eq!(stroke(BORDER_PX, dpi), normal);
+            assert_eq!(stroke(BORDER_HOT_PX, dpi), hot);
+            assert!(stroke(HOT_RING_PX, dpi) <= scale(GUTTER, dpi));
+        }
+    }
+
+    #[test]
+    fn dpi_changes_and_failed_allocations_never_reuse_a_stale_frame() {
+        let mut scene = View {
+            work: r(0, 0, 400, 240),
+            zones: vec![r(0, 0, 400, 240)],
+            labels: vec!["App".into()],
+            hot: None,
+        };
+        let mut cell = None;
+        unsafe {
+            assert_eq!(repaint(&mut cell, &scene, 96), Repaint::Redrawn(scene.work));
+            assert_eq!(repaint(&mut cell, &scene, 96), Repaint::Unchanged);
+            let p = cell.as_ref().unwrap();
+            let mask = p.text.mask.as_ref().unwrap();
+            assert!(mask.w < 200);
+            let handles = (mask.bmp, p.text.fonts[0].2 .0);
+            scene.hot = Some(0);
+            assert_eq!(repaint(&mut cell, &scene, 96), Repaint::Redrawn(scene.work));
+            let p = cell.as_ref().unwrap();
+            assert_eq!(
+                handles,
+                (p.text.mask.as_ref().unwrap().bmp, p.text.fonts[0].2 .0)
+            );
+            assert_eq!(
+                repaint(&mut cell, &scene, 144),
+                Repaint::Redrawn(scene.work)
+            );
+            assert_eq!(
+                cell.as_ref().unwrap().frame.pixels_ref(),
+                render(&scene, 144)
+            );
+            scene.work.r = 0;
+            assert_eq!(repaint(&mut cell, &scene, 144), Repaint::Failed);
+            assert!(cell.is_none());
+        }
+    }
+
     /// 오프스크린으로 실제 그리기를 해서 픽셀 알파를 확인한다(화면에는 아무것도 띄우지 않는다).
     /// WINSPLIT_OVERLAY_DUMP=<폴더>를 주면 밝은/어두운 배경에 합성한 그림을 BMP로 남긴다.
     #[test]
@@ -916,11 +1195,11 @@ mod tests {
             assert_eq!(at(s(2), s(2)), 0, "영역 밖은 완전 투명");
             assert_eq!(at(s(446), s(100)), 0, "영역 사이 간격도 투명");
             assert_eq!(at(s(8) + g - 1, s(100)), 0, "영역 안쪽 들임(GUTTER)도 투명");
-            let ring = scale(HOT_RING_PX, dpi).max(1);
+            let ring = stroke(HOT_RING_PX, dpi);
             assert_eq!(at(s(452) + g - ring - 1, s(100)), 0);
             assert_eq!(
                 at(s(452) + g - 1, s(100)),
-                premul(COLORS[1], 255),
+                premul(INKS[1], 255),
                 "강조 영역 바깥 실선은 영역 색"
             );
             // 둥근 모서리 바깥은 투명, 변 가운데는 테두리.
@@ -938,15 +1217,15 @@ mod tests {
             );
             assert_eq!(
                 at(s(8) + g, s(100)),
-                premul(COLORS[0], 255),
+                premul(INKS[0], 255),
                 "일반 영역 테두리는 영역 색"
             );
             assert_eq!(
-                at(s(8) + g + scale(BORDER_PX, dpi) - 1, s(100)),
-                premul(COLORS[0], 255)
+                at(s(8) + g + stroke(BORDER_PX, dpi) - 1, s(100)),
+                premul(INKS[0], 255)
             );
             assert_eq!(at(s(24), s(24)), premul(COLORS[0], FILL_ALPHA));
-            for d in 0..scale(BORDER_HOT_PX, dpi) {
+            for d in 0..stroke(BORDER_HOT_PX, dpi) {
                 assert_eq!(at(s(452) + g + d, s(100)), WHITE, "강조 영역 테두리는 흰색");
             }
             assert_eq!(at(s(468), s(24)), premul(COLORS[1], FILL_ALPHA_HOT));
@@ -959,6 +1238,9 @@ mod tests {
             for (i, z) in view.zones.iter().enumerate().take(4) {
                 let c = layout(z, dpi, true).chip.expect("칩");
                 let (cx, cr) = ((c.l + c.r) / 2, scale(CHIP_RADIUS, dpi));
+                if i == 1 {
+                    assert_eq!(at(cx, c.t + cr), premul(INKS[1], 255));
+                }
                 for y in c.t + cr..c.b - cr {
                     for x in cx - s(6)..cx + s(6) {
                         assert!(
@@ -1128,6 +1410,48 @@ mod tests {
 
     /// VIEW(전역)를 쓰는 테스트끼리 동시에 돌지 않게 한다.
     static SERIAL: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn reentrant_show_and_hide_apply_the_latest_request() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        thread_local! {
+            static REQUEST: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+        }
+        unsafe extern "system" fn nested(h: HWND, msg: u32, wp: usize, lp: isize) -> isize {
+            if msg == WM_WINDOWPOSCHANGING {
+                crate::guarded((), || match REQUEST.replace(0) {
+                    1 => {
+                        let work = r(-32000, -32000, -31936, -31952);
+                        show(h as H, &work, &[work], vec![String::new()], Some(0));
+                    }
+                    2 => hide(h as H),
+                    _ => {}
+                });
+            }
+            DefWindowProcW(h, msg, wp, lp)
+        }
+        unsafe {
+            let inst =
+                windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null());
+            let h = create(inst);
+            assert_ne!(h, 0);
+            SetWindowLongPtrW(hwnd(h), GWLP_WNDPROC, nested as *const () as isize);
+            let work = r(-32000, -32000, -31936, -31952);
+            REQUEST.set(1);
+            show(h, &work, &[work], vec![String::new()], None);
+            assert_eq!(view().as_ref().unwrap().scene.hot, Some(0));
+            assert_eq!(
+                PAINTED.with(|p| p.borrow().as_ref().unwrap().view.hot),
+                Some(0)
+            );
+            REQUEST.set(2);
+            show(h, &work, &[work], vec![String::new()], None);
+            assert!(view().is_none());
+            assert!(PAINTED.with(|p| p.borrow().is_none()));
+            assert_eq!(IsWindowVisible(hwnd(h)), 0);
+            DestroyWindow(hwnd(h));
+        }
+    }
 
     /// 창이 그림을 받지 않으면(여기서는 창 핸들이 없음) 보이는 내용과 그림을 비워, 다음 show가 처음부터 그린다.
     #[test]

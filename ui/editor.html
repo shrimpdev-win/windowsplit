@@ -41,16 +41,17 @@
   <aside class="panel" id="panel">
     <section class="card tcard">
       <div class="tch">
-        <input class="tname" id="name" maxlength="40" spellcheck="false" autocomplete="off" data-i18n-tip="lblName">
+        <input class="tname" id="name" aria-describedby="nameErr" maxlength="40" spellcheck="false" autocomplete="off" data-i18n-tip="lblName">
         <svg class="tpen" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20h4L18.5 9.5a2.1 2.1 0 0 0-4-4L4 16v4zM13.5 6.5l4 4"/></svg>
         <button class="ibtn sm" id="delTpl" data-i18n-tip="delTpl"></button>
       </div>
+      <div class="kerr" id="nameErr" role="status" hidden></div>
       <div class="tsub" id="tsub"></div>
       <div class="tstat" id="tstat" hidden></div>
       <button class="tmore" id="tmore" hidden></button>
-      <div class="srow col"><span class="lbl" data-i18n="lblMon"></span><div class="mons" id="mons"></div></div>
-      <div class="srow"><span class="lbl" data-i18n="lblHk"></span><div class="kw"><div class="kcap" id="hk" tabindex="0" aria-describedby="hkErr"></div><button class="ibtn sm" data-clr="hk"></button></div><div class="kerr" id="hkErr" role="alert" hidden></div></div>
-      <div class="srow"><span class="lbl" data-i18n="lblHkl"></span><div class="kw"><div class="kcap" id="hkl" tabindex="0" aria-describedby="hklErr"></div><button class="ibtn sm" data-clr="hkl"></button></div><div class="kerr" id="hklErr" role="alert" hidden></div></div>
+      <div class="srow col"><span class="lbl" id="lblMon" data-i18n="lblMon"></span><div class="mons" id="mons" role="group" aria-labelledby="lblMon"></div></div>
+      <div class="srow"><span class="lbl" id="lblHk" data-i18n="lblHk"></span><div class="kw"><div class="kcap" id="hk" role="button" aria-labelledby="lblHk hk" tabindex="0" aria-describedby="hkErr"></div><button class="ibtn sm" data-clr="hk"></button></div><div class="kerr" id="hkErr" role="alert" hidden></div></div>
+      <div class="srow"><span class="lbl" id="lblHkl" data-i18n="lblHkl"></span><div class="kw"><div class="kcap" id="hkl" role="button" aria-labelledby="lblHkl hkl" tabindex="0" aria-describedby="hklErr"></div><button class="ibtn sm" data-clr="hkl"></button></div><div class="kerr" id="hklErr" role="alert" hidden></div></div>
     </section>
     <div class="ghd" id="ghd"></div>
     <div class="zlist" id="cards"></div>
@@ -68,17 +69,19 @@
 <div class="pop menu" id="menu" role="menu" hidden></div>
 <div class="pop menu ctx" id="ctx" role="menu" hidden></div>
 <div class="pop menu" id="morepop" role="menu" hidden></div>
-<div class="pop settings" id="settings" role="dialog" hidden>
-  <div class="pophd"><span data-i18n="settings"></span><small data-i18n="settingsSub"></small></div>
-  <div class="sfl"><span data-i18n="language"></span><select class="selx" id="lang"></select></div>
+<div class="pop settings" id="settings" role="dialog" aria-labelledby="setT" hidden>
+  <div class="pophd"><span id="setT" data-i18n="settings"></span><small data-i18n="settingsSub"></small></div>
+  <div class="sfl"><label for="lang" data-i18n="language"></label><select class="selx" id="lang"></select></div>
   <p class="phelp" data-i18n="langTip"></p>
-  <div class="sfl"><span data-i18n="theme"></span><div class="seg" id="themeSeg"></div></div>
+  <div class="sfl"><span data-i18n="theme"></span><div class="seg" id="themeSeg" role="group"></div></div>
   <p class="phelp" data-i18n="themeTip"></p>
   <div class="msep"></div>
   <div id="gkeys"></div>
   <div class="msep"></div>
   <div class="sfl"><span></span><button class="btn sm" id="introAgain" data-i18n="introAgain"></button></div>
 </div>
+<div class="sr-only" id="live" role="status" aria-live="polite" aria-atomic="true"></div>
+<div class="sr-only" id="alert" role="alert" aria-atomic="true"></div>
 <div class="toast" id="toast" hidden></div>
 <!-- 앱 안 확인 대화상자(confirm 대신). 포커스를 가두고 Esc = 취소. -->
 <div class="dlgwrap" id="dlg" hidden>

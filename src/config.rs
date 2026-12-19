@@ -2,7 +2,128 @@
 
 use crate::lang::M;
 use serde::{Deserialize, Serialize};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
+
+pub const MAX_GAP: i32 = 64;
+
+/// 드래그 배치 수정 키 비트마스크.
+pub const DRAG_SHIFT: u8 = 1 << 0;
+pub const DRAG_CTRL: u8 = 1 << 1;
+pub const DRAG_ALT: u8 = 1 << 2;
+
+/// 창 드래그 시 영역 오버레이를 표시하는 조건.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DragMode {
+    /// 드래그 배치를 사용하지 않음.
+    Off,
+    /// 수정 키 없이 드래그하면 항상 표시.
+    Always,
+    /// 지정한 수정 키들을 모두 누른 채 드래그할 때 표시(0이 아닌 비트마스크).
+    Keys(u8),
+}
+
+impl DragMode {
+    /// 설정 문자열을 해석한다. "off"/"disabled"는 사용 안 함, ""/"none"은 항상 표시,
+    /// "shift"/"ctrl"/"alt"의 단일·"+" 조합은 해당 키 조합. 알 수 없는 값은 안전하게 Shift로 본다.
+    pub fn parse(modifier: &str) -> Self {
+        let raw = modifier.trim();
+        if raw.is_empty() || raw.eq_ignore_ascii_case("none") {
+            return Self::Always;
+        }
+        if raw.eq_ignore_ascii_case("off") || raw.eq_ignore_ascii_case("disabled") {
+            return Self::Off;
+        }
+        let mut mask = 0u8;
+        let mut count = 0usize;
+        for part in raw.split('+') {
+            let token = part.trim();
+            if token.is_empty() {
+                return Self::Keys(DRAG_SHIFT);
+            }
+            count += 1;
+            if token.eq_ignore_ascii_case("shift") {
+                mask |= DRAG_SHIFT;
+            } else if token.eq_ignore_ascii_case("ctrl") || token.eq_ignore_ascii_case("control") {
+                mask |= DRAG_CTRL;
+            } else if token.eq_ignore_ascii_case("alt") {
+                mask |= DRAG_ALT;
+            } else {
+                return Self::Keys(DRAG_SHIFT);
+            }
+        }
+        if count > 0 && mask != 0 {
+            Self::Keys(mask)
+        } else {
+            Self::Keys(DRAG_SHIFT)
+        }
+    }
+
+    /// 설정 파일(`drag_modifier`)에 저장할 정규 문자열.
+    pub fn as_config(self) -> String {
+        match self {
+            Self::Off => "off".into(),
+            Self::Always => "none".into(),
+            Self::Keys(mask) => {
+                let mut parts = Vec::with_capacity(3);
+                if mask & DRAG_CTRL != 0 {
+                    parts.push("ctrl");
+                }
+                if mask & DRAG_ALT != 0 {
+                    parts.push("alt");
+                }
+                if mask & DRAG_SHIFT != 0 {
+                    parts.push("shift");
+                }
+                if parts.is_empty() {
+                    "off".into()
+                } else {
+                    parts.join("+")
+                }
+            }
+        }
+    }
+
+    /// UI 표기용 키 이름(예: "Shift", "Ctrl+Shift", "Ctrl+Alt+Shift"). 키가 없으면 None.
+    pub fn keys_label(self) -> Option<String> {
+        let Self::Keys(mask) = self else {
+            return None;
+        };
+        let mut parts = Vec::with_capacity(3);
+        if mask & DRAG_CTRL != 0 {
+            parts.push("Ctrl");
+        }
+        if mask & DRAG_ALT != 0 {
+            parts.push("Alt");
+        }
+        if mask & DRAG_SHIFT != 0 {
+            parts.push("Shift");
+        }
+        (!parts.is_empty()).then(|| parts.join("+"))
+    }
+
+    pub fn has_key(self, bit: u8) -> bool {
+        matches!(self, Self::Keys(mask) if mask & bit != 0)
+    }
+
+    /// 수정 키 하나를 켜거나 끈다. Off/Always 상태에서는 해당 키만 켜고,
+    /// 마지막 남은 키를 끄면 Off가 된다.
+    pub fn toggle_key(self, bit: u8) -> Self {
+        match self {
+            Self::Off | Self::Always => Self::Keys(bit),
+            Self::Keys(mask) => {
+                let next = mask ^ bit;
+                if next == 0 {
+                    Self::Off
+                } else {
+                    Self::Keys(next)
+                }
+            }
+        }
+    }
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -11,7 +132,7 @@ pub struct Config {
     pub active: String,
     /// 영역 사이 간격(픽셀).
     pub gap: i32,
-    /// 드래그 중 영역 표시 조건: "shift" | "ctrl" | "alt" | "none"(항상 표시).
+    /// 드래그 중 영역 표시 조건: "off"(사용 안 함) | "none"(항상 표시) | "shift"/"ctrl"/"alt" 단일 또는 "+" 조합(예: "ctrl+shift").
     pub drag_modifier: String,
     /// 표시 언어: "auto"(Windows 표시 언어) | "ko" | "en" | "zh" | "ja".
     #[serde(skip_serializing_if = "is_auto")]
@@ -213,13 +334,22 @@ pub fn load() -> Result<Config, String> {
 }
 
 fn load_from(p: &Path) -> Result<Config, String> {
-    if !p.exists() {
-        let cfg = Config::default();
-        save_to(p, &cfg)?;
-        return Ok(cfg);
-    }
-    let bytes = std::fs::read(p).map_err(|e| M::ConfigRead.with(&[&e.to_string()]))?;
-    parse(&bytes).map_err(|e| match backup_broken(p) {
+    let bytes = match std::fs::read(p) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let cfg = Config::default();
+            // Publish the defaults only if another instance has not created the file first.
+            match write_config(p, &cfg, false) {
+                Ok(()) => return Ok(cfg),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    std::fs::read(p).map_err(|e| M::ConfigRead.with(&[&e.to_string()]))?
+                }
+                Err(e) => return Err(M::ConfigWrite.with(&[&e.to_string()])),
+            }
+        }
+        Err(e) => return Err(M::ConfigRead.with(&[&e.to_string()])),
+    };
+    parse(&bytes).map_err(|e| match backup_broken(p, &bytes) {
         Some(b) => M::ConfigBackedUp.with(&[&e, &b.display().to_string()]),
         None => e,
     })
@@ -249,7 +379,7 @@ fn reread_from(p: &Path) -> Reread {
     match parse(&bytes) {
         Ok(cfg) => Reread::Loaded(cfg),
         // 원본을 보관하지 못했으면 덮어쓰지 않는다.
-        Err(e) => match backup_broken(p) {
+        Err(e) => match backup_broken(p, &bytes) {
             Some(_) => Reread::Overwritable,
             None => Reread::Unreadable(e),
         },
@@ -272,52 +402,82 @@ pub fn save(cfg: &Config) -> Result<(), String> {
 
 fn save_to(p: &Path, cfg: &Config) -> Result<(), String> {
     validate(cfg)?;
-    if let Some(dir) = p.parent() {
-        let _ = std::fs::create_dir_all(dir);
+    match std::fs::read(p) {
+        Ok(bytes) => {
+            if let Err(err) = parse(&bytes) {
+                if backup_broken(p, &bytes).is_none() {
+                    return Err(M::ConfigBackupFailed.with(&[&err]));
+                }
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(M::ConfigRead.with(&[&e.to_string()])),
     }
-    // 지금 파일을 읽을 수 없는 상태면(직접 고치다 깨진 경우 등) 덮어쓰기 전에 보관한다.
-    if std::fs::read(p).is_ok_and(|bytes| parse(&bytes).is_err()) {
-        backup_broken(p);
-    }
-    let text = serde_json::to_string_pretty(cfg).map_err(|e| e.to_string())?;
-    write_atomic(p, text.as_bytes()).map_err(|e| M::ConfigWrite.with(&[&e.to_string()]))
+    write_config(p, cfg, true).map_err(|e| M::ConfigWrite.with(&[&e.to_string()]))
 }
 
-/// 같은 폴더의 임시 파일에 쓰고 원래 파일과 바꿔 끼운다.
-fn write_atomic(p: &Path, data: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
-    let name = p
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    // 편집기와 트레이(다른 프로세스)가 동시에 저장해도 임시 파일이 겹치지 않게 프로세스 번호를 붙인다.
-    let tmp = p.with_file_name(format!("{name}.{}.tmp", std::process::id()));
-    let written = std::fs::File::create(&tmp).and_then(|mut f| {
-        f.write_all(data)?;
-        f.sync_all()
+fn write_config(p: &Path, cfg: &Config, replace: bool) -> io::Result<()> {
+    if let Some(dir) = p.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    write_atomic(p, &serde_json::to_vec_pretty(cfg)?, replace)
+}
+
+fn publish(tmp: &Path, p: &Path, replace: bool) -> io::Result<()> {
+    if replace {
+        return std::fs::rename(tmp, p);
+    }
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::MoveFileW;
+    let wide = |path: &Path| {
+        path.as_os_str()
+            .encode_wide()
+            .chain([0])
+            .collect::<Vec<_>>()
+    };
+    if unsafe { MoveFileW(wide(tmp).as_ptr(), wide(p).as_ptr()) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn write_atomic(p: &Path, data: &[u8], replace: bool) -> io::Result<()> {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let name = p.file_name().unwrap_or_default().to_string_lossy();
+    let (tmp, mut file) = loop {
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = p.with_file_name(format!("{name}.{}.{seq}.tmp", std::process::id()));
+        match std::fs::File::create_new(&tmp) {
+            Ok(file) => break (tmp, file),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    };
+    let result = file.write_all(data).and_then(|_| file.sync_all());
+    drop(file);
+    let result = result.and_then(|_| {
+        for _ in 0..4 {
+            match publish(&tmp, p, replace) {
+                Err(e)
+                    if e.kind() == io::ErrorKind::PermissionDenied
+                        || e.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32) =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(40))
+                }
+                result => return result,
+            }
+        }
+        publish(&tmp, p, replace)
     });
-    if let Err(e) = written {
+    if result.is_err() {
         let _ = std::fs::remove_file(&tmp);
-        return Err(e);
     }
-    // 백신 검사 등으로 잠깐 잠겨 있을 수 있어 몇 번 다시 해 본다.
-    for attempt in 0..5 {
-        if std::fs::rename(&tmp, p).is_ok() {
-            return Ok(());
-        }
-        if attempt < 4 {
-            std::thread::sleep(std::time::Duration::from_millis(40));
-        }
-    }
-    let _ = std::fs::remove_file(&tmp);
-    // 다른 프로그램이 파일을 바꿔 끼울 수 없게 열어 두었으면 예전처럼 직접 쓴다.
-    std::fs::write(p, data)
+    result
 }
 
 /// 읽지 못한 설정 파일을 `<이름>.broken-<수정 시각(UTC)>.json`으로 복사해 두고 그 경로를 돌려준다.
 /// 같은 파일을 여러 번 읽어도 백업은 하나만 생긴다.
-fn backup_broken(p: &Path) -> Option<PathBuf> {
-    let bytes = std::fs::read(p).ok()?;
+fn backup_broken(p: &Path, bytes: &[u8]) -> Option<PathBuf> {
     let modified = std::fs::metadata(p).and_then(|m| m.modified()).ok()?;
     let secs = modified
         .duration_since(std::time::UNIX_EPOCH)
@@ -335,10 +495,25 @@ fn backup_broken(p: &Path) -> Option<PathBuf> {
             format!("{base}-{n}.json")
         };
         let backup = p.with_file_name(name);
-        match std::fs::read(&backup) {
-            Ok(old) if old == bytes => return Some(backup),
-            Ok(_) => continue,
-            Err(_) => return std::fs::write(&backup, &bytes).ok().map(|()| backup),
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&backup)
+        {
+            Ok(mut file) => {
+                if file.write_all(bytes).and_then(|_| file.sync_all()).is_err() {
+                    drop(file);
+                    let _ = std::fs::remove_file(&backup);
+                    return None;
+                }
+                return Some(backup);
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                if std::fs::read(&backup).is_ok_and(|old| old == bytes) {
+                    return Some(backup);
+                }
+            }
+            Err(_) => return None,
         }
     }
     None
@@ -377,7 +552,17 @@ fn validate(cfg: &Config) -> Result<(), String> {
     if cfg.templates.is_empty() {
         return Err(M::ConfigNoTemplates.text().into());
     }
+    if !(0..=MAX_GAP).contains(&cfg.gap) {
+        return Err(M::ConfigGap.with(&[&MAX_GAP.to_string()]));
+    }
+    let mut names = std::collections::HashSet::new();
     for t in &cfg.templates {
+        if t.monitor == Some(0) {
+            return Err(M::ConfigMonitor.with(&[&t.name]));
+        }
+        if !names.insert(t.name.trim()) {
+            return Err(M::ConfigDuplicate.with(&[t.name.trim()]));
+        }
         if t.zones.is_empty() {
             return Err(M::ConfigNoZones.with(&[&t.name]));
         }
@@ -498,6 +683,80 @@ mod tests {
             .collect();
         names.sort();
         names
+    }
+
+    #[test]
+    fn config_limits_match_the_editor() {
+        let mut cfg = Config::default();
+        for gap in [0, 64] {
+            cfg.gap = gap;
+            assert!(validate(&cfg).is_ok());
+        }
+        for gap in [-1, 65, i32::MAX] {
+            cfg.gap = gap;
+            assert!(validate(&cfg).is_err());
+        }
+        cfg.gap = 8;
+        cfg.templates[0].monitor = Some(0);
+        assert!(validate(&cfg).is_err());
+        cfg.templates[0].monitor = Some(1);
+        cfg.templates[1].name = format!(" {} ", cfg.templates[0].name);
+        assert!(validate(&cfg).is_err());
+    }
+
+    #[test]
+    fn a_failed_rename_never_truncates_the_destination() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+        let dir = temp_dir("rename");
+        let p = dir.join("config.json");
+        let cfg = load_from(&p).unwrap();
+        let original = std::fs::read(&p).unwrap();
+        assert_eq!(
+            write_atomic(&p, b"other", false).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .open(&p)
+            .unwrap();
+        assert!(save_to(&p, &Config { gap: 11, ..cfg }).is_err());
+        drop(lock);
+        assert_eq!(std::fs::read(&p).unwrap(), original);
+        assert_eq!(files(&dir), ["config.json"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_unavailable_backup_stops_the_save() {
+        let dir = temp_dir("backup-full");
+        let p = dir.join("config.json");
+        std::fs::write(&p, b"broken").unwrap();
+        let secs = p
+            .metadata()
+            .unwrap()
+            .modified()
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let base = format!("config.broken-{}", utc_stamp(secs));
+        for n in 0..100 {
+            let suffix = if n == 0 {
+                String::new()
+            } else {
+                format!("-{n}")
+            };
+            std::fs::write(dir.join(format!("{base}{suffix}.json")), b"prior").unwrap();
+        }
+        assert!(save_to(&p, &Config::default()).is_err());
+        assert_eq!(std::fs::read(&p).unwrap(), b"broken");
+        assert_eq!(
+            std::fs::read(dir.join(format!("{base}.json"))).unwrap(),
+            b"prior"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -726,5 +985,52 @@ mod tests {
         for shortcut in ["", "shift", "ctrl+shift", "ctrl+", "ctrl+a+b", "ctrl+f25"] {
             assert_eq!(parse_hotkey(shortcut), None, "{shortcut}");
         }
+    }
+
+    #[test]
+    fn drag_mode_parses_single_combo_always_and_off() {
+        assert_eq!(DragMode::parse("off"), DragMode::Off);
+        assert_eq!(DragMode::parse(" DISABLED "), DragMode::Off);
+        assert_eq!(DragMode::parse("none"), DragMode::Always);
+        assert_eq!(DragMode::parse(""), DragMode::Always);
+        assert_eq!(DragMode::parse("shift"), DragMode::Keys(DRAG_SHIFT));
+        assert_eq!(DragMode::parse("Ctrl"), DragMode::Keys(DRAG_CTRL));
+        assert_eq!(DragMode::parse("alt"), DragMode::Keys(DRAG_ALT));
+        assert_eq!(
+            DragMode::parse("Shift + Ctrl"),
+            DragMode::Keys(DRAG_CTRL | DRAG_SHIFT)
+        );
+        assert_eq!(
+            DragMode::parse("alt+shift+ctrl"),
+            DragMode::Keys(DRAG_CTRL | DRAG_ALT | DRAG_SHIFT)
+        );
+        assert_eq!(DragMode::parse("weird"), DragMode::Keys(DRAG_SHIFT));
+        assert_eq!(DragMode::parse("ctrl+weird"), DragMode::Keys(DRAG_SHIFT));
+        assert_eq!(DragMode::parse("ctrl+"), DragMode::Keys(DRAG_SHIFT));
+        assert_eq!(DragMode::Off.as_config(), "off");
+        assert_eq!(DragMode::Always.as_config(), "none");
+        assert_eq!(
+            DragMode::Keys(DRAG_CTRL | DRAG_SHIFT).as_config(),
+            "ctrl+shift"
+        );
+        assert_eq!(
+            DragMode::Keys(DRAG_CTRL | DRAG_SHIFT)
+                .keys_label()
+                .as_deref(),
+            Some("Ctrl+Shift")
+        );
+        // 토글 동작: Off/Always → 단일 키, 추가 클릭 → 조합, 마지막 키 해제 → Off.
+        let m = DragMode::Off.toggle_key(DRAG_SHIFT);
+        assert_eq!(m, DragMode::Keys(DRAG_SHIFT));
+        let m = m.toggle_key(DRAG_CTRL);
+        assert_eq!(m, DragMode::Keys(DRAG_CTRL | DRAG_SHIFT));
+        let m = m.toggle_key(DRAG_SHIFT);
+        assert_eq!(m, DragMode::Keys(DRAG_CTRL));
+        let m = m.toggle_key(DRAG_CTRL);
+        assert_eq!(m, DragMode::Off);
+        assert_eq!(
+            DragMode::Always.toggle_key(DRAG_ALT),
+            DragMode::Keys(DRAG_ALT)
+        );
     }
 }

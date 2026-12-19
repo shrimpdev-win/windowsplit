@@ -116,9 +116,10 @@ function toCells(z, cols, rows) {
     h: clamp(Math.round((z.y + z.h) * rows) - r, 1, rows - r),
   };
 }
+const gridCount = (v) => clamp(Math.round(Number(v)) || 1, 1, MAX_GRID);
 function fromConfig(t) {
-  const cols = t.grid ? t.grid[0] : pickCount(t.zones.flatMap((z) => [z.x, z.x + z.w]), [12, 6, 16]);
-  const rows = t.grid ? t.grid[1] : pickCount(t.zones.flatMap((z) => [z.y, z.y + z.h]), [6, 4, 9]);
+  const cols = t.grid ? gridCount(t.grid[0]) : pickCount(t.zones.flatMap((z) => [z.x, z.x + z.w]), [12, 6, 16]);
+  const rows = t.grid ? gridCount(t.grid[1]) : pickCount(t.zones.flatMap((z) => [z.y, z.y + z.h]), [6, 4, 9]);
   return {
     name: t.name, hotkey: t.hotkey || '', launch: t.launch_hotkey || '', monitor: t.monitor || 0, cols, rows, // monitor 0 = 지정 안 함
     zones: t.zones.map((z) => ({ ...toCells(z, cols, rows), app: z.app ? { ...z.app } : null })),
@@ -147,7 +148,7 @@ function toConfig(t) {
 // ───────────── 상태와 실행 취소 ─────────────
 
 /** 고를 수 있는 모니터 번호의 개수. 설정에 저장되며, 지금 연결된 모니터 수에 따라 바뀌지 않는다. */
-const slotsOf = (cfg) => Math.max(cfg.monitor_count || INIT.monitors.length, ...cfg.templates.map((t) => t.monitor || 0));
+const slotsOf = (cfg) => Math.max(1, cfg.monitor_count || INIT.monitors.length, ...cfg.templates.map((t) => t.monitor || 0));
 /** 설정의 active 이름에 해당하는 템플릿 번호. 없으면 0(저장할 때 첫 템플릿이 활성이 된다). */
 const activeOf = (cfg) => Math.max(0, cfg.templates.findIndex((t) => t.name === cfg.active));
 const clone = (v) => JSON.parse(JSON.stringify(v));
@@ -161,10 +162,11 @@ const S = {
   // 활성 템플릿은 이름이 아니라 번호로 따라간다. 이름을 고치는 도중 다른 템플릿과 이름이 잠깐 같아져도 활성이 넘어가지 않게.
   act: activeOf(INIT.config),
   sel: null, // 선택한 영역 번호
-  filling: null, // [지금 배치 가져오기] 응답을 기다리는 중이면 { ti }
+  filling: null,
   apps: INIT.apps || [],
   icons: lowerKeys(INIT.icons), // 경로(소문자) → 아이콘 data URL
   customGrid: false,
+  advOpen: false,
   dirty: false,
   testing: false, // 앱 묶음 테스트가 도는 중
   testTi: -1, // 테스트를 시작한 템플릿 번호(그 템플릿에서만 영역에 진행 표시를 한다)
@@ -200,7 +202,7 @@ let savedKey = savedKeyOf(JSON.parse(last)); // 마지막으로 불러오거나 
 const isDirty = (snap) => savedKeyOf(JSON.parse(snap)) !== savedKey;
 
 /** 상태를 바꾼 뒤 부른다. 실행 취소 지점을 남긴다. */
-function commit() {
+function commit({ keepTest = false } = {}) {
   const now = snapshot();
   if (now === last) return;
   undoStack.push(last);
@@ -209,7 +211,7 @@ function commit() {
   last = now;
   S.dirty = isDirty(now);
   // 영역별 테스트 결과는 편집하면 더는 맞지 않으므로 지운다.
-  if (S.testFails) {
+  if (S.testFails && !keepTest && S.testTi === S.ti) {
     S.testFails = null;
     queueMicrotask(() => {
       if (!drag) renderZones();
@@ -220,6 +222,7 @@ function commit() {
   renderStatus(); // "저장하고 켜기" ↔ "이 템플릿 켜기"
 }
 function restore(snap) {
+  resetEditing();
   const o = JSON.parse(snap);
   const end = o.tpls.length - 1;
   Object.assign(S, { tpls: o.tpls, ti: clamp(o.ti, 0, end), act: clamp(o.act, 0, end), slots: o.slots, sel: null, dirty: isDirty(snap) });
@@ -270,6 +273,7 @@ const overlaps = (a, b) => a.c < b.c + b.w && b.c < a.c + a.w && a.r < b.r + b.h
 /** 격자 안에 있고 다른 영역과 겹치지 않는지. `skip`번 영역은 비교에서 뺀다. */
 function fits(rect, skip) {
   const t = tpl();
+  if (![rect.c, rect.r, rect.w, rect.h].every(Number.isInteger)) return false;
   if (rect.w < 1 || rect.h < 1 || rect.c < 0 || rect.r < 0 || rect.c + rect.w > t.cols || rect.r + rect.h > t.rows) return false;
   return t.zones.every((z, i) => i === skip || !overlaps(rect, z));
 }
@@ -283,7 +287,8 @@ const hasOverlap = () => tpl().zones.some((a, i) => tpl().zones.some((b, j) => j
 const pct = (n, d) => Math.round((n / d) * 100) + '%';
 
 function appName(path) {
-  const file = String(path).split(/[\\/]/).pop();
+  const trimmed = String(path).replace(/[\\/]+$/, '');
+  const file = trimmed.split(/[\\/]/).pop() || String(path);
   return file.replace(/\.exe$/i, '') || file;
 }
 /** 아이콘이 없을 때 쓸 글리프. 알 만한 종류가 아니면 null(머리글자 타일). */
@@ -304,8 +309,10 @@ function glyphOf(path) {
 /** 앱 타일: 추출한 아이콘이 있으면 그 그림, 없으면 이름으로 정한 색의 그라데이션 글리프(또는 머리글자). */
 function appTile(path, size) {
   const s = size ? ` style="--s:${size}px"` : '';
-  const url = S.icons[String(path).toLowerCase()];
-  if (url) return `<span class="gt img"${s}><img src="${esc(url)}" alt="" draggable="false"></span>`;
+  const key = String(path).toLowerCase();
+  const tile = `data-icon="${esc(key)}"`;
+  const url = S.icons[key];
+  if (url) return `<span class="gt img" ${tile}${s}><img src="${esc(url)}" alt="" draggable="false"></span>`;
   const name = appName(path);
   let hash = 0;
   for (const ch of name.toLowerCase()) hash = (hash * 31 + ch.charCodeAt(0)) % 360;
@@ -313,7 +320,7 @@ function appTile(path, size) {
   const inner = glyph
     ? `<svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="${GLYPHS[glyph]}"/></svg>`
     : `<b>${esc(name.charAt(0).toUpperCase() + name.slice(1, 2).toLowerCase())}</b>`;
-  return `<span class="gt" style="--a:hsl(${hash} 52% 46%)${size ? `;--s:${size}px` : ''}">${inner}</span>`;
+  return `<span class="gt" ${tile} style="--a:hsl(${hash} 52% 46%)${size ? `;--s:${size}px` : ''}">${inner}</span>`;
 }
 /** 앱을 지정하지 않은 영역의 빈 타일. */
 const noAppTile = (size) => `<span class="gnone"${size ? ` style="--s:${size}px"` : ''}>${size && size < 26 ? '' : ic('plus')}</span>`;
@@ -328,8 +335,15 @@ function zoneHotkey(i) {
 }
 const thumb = (t) => `<span class="thumb">${t.zones.map((z, i) => `<b style="left:${(z.c / t.cols) * 100}%;top:${(z.r / t.rows) * 100}%;width:${(z.w / t.cols) * 100}%;height:${(z.h / t.rows) * 100}%;background:${zvar(i)}"></b>`).join('')}</span>`;
 /** 분할 모양 미리보기(영역 색 사각형). */
+const sameRect = (a, b) => a.c === b.c && a.r === b.r && a.w === b.w && a.h === b.h;
+function presetOn(p, t) {
+  return p.zones.length === t.zones.length && p.zones.every(([x, y, w, h]) => {
+    const rect = toCells({ x, y, w, h }, t.cols, t.rows);
+    return t.zones.some((z) => sameRect(z, rect));
+  });
+}
 function presetSvg(p, w, h) {
-  return `<svg class="pv" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}" aria-hidden="true">${p.zones.map(([x, y, zw, zh], i) => `<rect x="${x * w + 1}" y="${y * h + 1}" width="${zw * w - 2}" height="${zh * h - 2}" rx="2" style="fill:color-mix(in srgb,${zvar(i)} 30%,transparent);stroke:${zvar(i)}" stroke-width="1.2"/>`).join('')}</svg>`;
+  return `<svg class="pv" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}" aria-hidden="true">${p.zones.map(([x, y, zw, zh], i) => `<rect x="${x * w + 1}" y="${y * h + 1}" width="${zw * w - 2}" height="${zh * h - 2}" rx="2" style="fill:color-mix(in srgb,${zvar(i)} 34%,transparent);stroke:${zvar(i)}" stroke-width="1.4"/>`).join('')}</svg>`;
 }
 /** 템플릿이 쓰는 모니터 설명: { name, dims }. */
 function monInfo(t) {
@@ -363,11 +377,12 @@ const dragUse = () => (dragKeyName() ? tr('dragUse', dragKeyName()) : tr('dragUs
 let staticKey = '';
 function renderStatic() {
   LANG = resolveLanguage(S.cfg.language, INIT.system_language);
-  const chosen = I18N[S.cfg.language] ? S.cfg.language : 'auto';
+  const chosen = Object.hasOwn(I18N, S.cfg.language) ? S.cfg.language : 'auto';
   // 언어가 그대로면 다시 그리지 않는다(언어 선택 칸이 열린 채 다시 만들어지지 않게).
   if (staticKey === LANG + chosen) return;
   staticKey = LANG + chosen;
   document.documentElement.lang = LANG;
+  if (!$('intro').hidden) renderIntro();
   for (const el of document.querySelectorAll('[data-i18n]')) el.textContent = tr(el.dataset.i18n);
   for (const el of document.querySelectorAll('[data-i18n-tip]')) {
     el.title = tr(el.dataset.i18nTip);
@@ -395,8 +410,8 @@ const pressed = (on) => `${BTN} aria-pressed="${on ? 'true' : 'false'}"`;
 
 /** 포커스가 있던 요소를 다시 찾을 선택자(id 또는 data-* 속성). */
 function focusSelector(el) {
-  if (el.id) return '#' + el.id;
-  const parts = Object.entries(el.dataset).map(([k, v]) => `[data-${k.replace(/[A-Z]/g, (c) => '-' + c.toLowerCase())}="${v}"]`);
+  if (el.id) return '#' + CSS.escape(el.id);
+  const parts = Object.entries(el.dataset).map(([k, v]) => `[data-${k.replace(/[A-Z]/g, (c) => '-' + c.toLowerCase())}="${CSS.escape(v)}"]`);
   return parts.length ? parts.join('') : null;
 }
 /** innerHTML을 바꾸되, 그 안에 포커스가 있었으면 새로 만든 같은 요소로 옮긴다(키보드로 쓰는 중에 포커스를 잃지 않게). */
@@ -502,6 +517,7 @@ function onLabel(t) {
 const tabTitle = (t) => [t.name || tr('noName'), monInfo(t).name, t.hotkey ? tr('tipSwitch', prettyKey(t.hotkey)) : '',
   t.launch ? tr('tipLaunch', prettyKey(t.launch)) : '', onLabel(t)].filter(Boolean).join(' · ');
 function renderTabs() {
+  if (reorder?.kind === 'tab') return;
   const canDelete = S.tpls.length > 1;
   setHTML($('tabs'), S.tpls.map((t, i) => {
     const mons = monsOn(t);
@@ -559,11 +575,15 @@ function renderBar() {
   // 좁은 창에서는 글자(.t)를 숨기고 아이콘만 남기므로, 같은 뜻을 툴팁으로도 둔다.
   setHTML($('bar'), `
     <span class="tlabel" title="${tr('density')}">${ic('grid')}<span class="t">${tr('density')}</span></span>
-    <div class="seg" aria-label="${tr('density')}">${DENSITIES.map(([c, r], i) => `<span class="${!custom && i === preset ? 'on' : ''}" data-density="${i}" ${pressed(!custom && i === preset)}>${c} × ${r}</span>`).join('')}${custom
-      ? `<span class="on custom"><span class="cn">${tr('custom')}</span><input id="gcols" type="number" min="1" max="${MAX_GRID}" value="${t.cols}" aria-label="${tr('density')} ↔"><i class="mute">×</i><input id="grows" type="number" min="1" max="${MAX_GRID}" value="${t.rows}" aria-label="${tr('density')} ↕"></span>`
+    <div class="seg" role="group" aria-label="${tr('density')}">${DENSITIES.map(([c, r], i) => `<span class="${!custom && i === preset ? 'on' : ''}" data-density="${i}" ${pressed(!custom && i === preset)}>${c} × ${r}</span>`).join('')}${custom
+      ? `<span class="on custom"><span class="cn">${tr('custom')}</span><input id="gcols" type="number" min="1" max="${MAX_GRID}" value="${t.cols}" aria-label="${tr('gcols')}"><i class="mute">×</i><input id="grows" type="number" min="1" max="${MAX_GRID}" value="${t.rows}" aria-label="${tr('grows')}"></span>`
       : `<span data-density="custom" ${BTN}>${tr('custom')}</span>`}</div>
     <span class="vsep"></span>
-    <div class="presets" aria-label="${tr('presets')}">${PRESETS.map((p, i) => `<span class="pbtn" data-preset="${i}" title="${esc(tr('presetTip', p.name || tr(p.key)))}" ${BTN}>${presetSvg(p, 26, 16)}<span class="t">${p.name || tr(p.key)}</span><span class="ts">${p.name || tr(p.key + 's')}</span></span>`).join('')}</div>
+    <div class="presets" role="group" aria-label="${tr('presets')}">${PRESETS.map((p, i) => {
+      const on = presetOn(p, t);
+      const name = p.name || tr(p.key);
+      return `<span class="pbtn${on ? ' on' : ''}" data-preset="${i}" aria-label="${esc(name)}" title="${esc(tr('presetTip', name))}" ${pressed(on)}>${presetSvg(p, 28, 18)}<span class="t">${name}</span><span class="ts">${p.name || tr(p.key + 's')}</span></span>`;
+    }).join('')}</div>
     <span class="grow"></span>
     <span class="tlabel help" title="${tr('gap')} — ${tr('gapTip')}">${ic('gap')}<span class="t">${tr('gap')}</span>${ic('info')}</span>
     <div class="custom"><input id="gap" type="number" min="0" max="64" value="${S.cfg.gap}" aria-label="${tr('gap')} (px) — ${tr('gapTip')}" title="${tr('gapTip')}"><span class="mute">px</span></div>
@@ -610,7 +630,7 @@ const HANDLES = ['nw', 'n', 'ne', 'e', 'se', 's', 'sw', 'w'].map((h) => `<span c
 
 /** 앱 묶음 테스트 진행 표시(영역 오른쪽 위 칩). */
 function testChip(i) {
-  if (S.testTi !== S.ti || !tpl().zones[i].app) return '';
+  if (S.testTi !== S.ti || !tpl().zones[i]?.app) return '';
   if (S.testing) return `<span class="chip run"><span class="spin"></span><span class="ct">${tr('chipRun')}</span></span>`;
   const why = failOf(i);
   if (why) {
@@ -621,13 +641,14 @@ function testChip(i) {
   return '';
 }
 /** 마지막 테스트에서 `i`번 영역이 실패한 까닭('launch' | 'window'). 이 템플릿의 테스트가 아니거나 성공했으면 null. */
-const failOf = (i) => (S.testFails && S.testTi === S.ti && !S.testing ? S.testFails[i] || null : null);
+const failOf = (i) => (S.testFails && S.testTi === S.ti && !S.testing && tpl().zones[i]?.app ? S.testFails[i] || null : null);
 /** 막 생긴 영역이면 튀어나오는 효과. 다시 그려도 이어지도록 지난 시간만큼 음수 지연을 준다. */
 function popFx(i) {
   if (!S.fx || !S.fx.idx.includes(i)) return null;
   const el = Date.now() - S.fx.t - S.fx.idx.indexOf(i) * 35;
   return el < 220 ? -Math.max(0, el) : null;
 }
+const sizeLabel = (z, t) => `<b>${tr('cells', z.w, z.h)}</b><i> · ${pct(z.w, t.cols)} × ${pct(z.h, t.rows)}</i>`;
 function zoneHTML(z, i, swap) {
   const app = z.app;
   const sel = i === S.sel;
@@ -643,7 +664,7 @@ function zoneHTML(z, i, swap) {
   return `
     <div class="${cls}" data-z="${i}" tabindex="-1" role="button" aria-label="${esc(label)}" aria-pressed="${sel}" style="${place(z)};${zvars(i)}${pop !== null ? `;animation-delay:${pop}ms` : ''}">
       <div class="zc"><span class="zn">${i + 1}</span>${app ? appTile(app.path) : noAppTile()}<span class="ztx"><span class="za ${app ? '' : 'none'}">${app ? esc(appName(app.path)) : tr('appAdd')}</span>${keys(key)}</span></div>
-      ${chip ? `<span class="zchip">${chip}</span>` : ''}<span class="sz">${tr('cells', z.w, z.h)}</span>${sel ? HANDLES : ''}
+      ${chip ? `<span class="zchip">${chip}</span>` : ''}<span class="sz">${sizeLabel(z, t)}</span>${sel ? HANDLES : ''}
     </div>`;
 }
 /** `paint`: 칠하는 중인 사각형, `swap`: 자리를 바꿀 두 영역 번호. */
@@ -676,21 +697,39 @@ function renderStage() {
   if (!onb.hidden) {
     onb.innerHTML = `<div class="onbh"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="3" width="11" height="18" rx="3" fill="#1A6FE0"/><rect x="15" y="3" width="7" height="8" rx="2.2" fill="#4E9BFF"/><rect x="15" y="13" width="7" height="8" rx="2.2" fill="#F28C28"/></svg>
       <div><b>${tr('onbTitle')}</b><small>${tr('onbSub')}</small></div></div>
-      <div class="onbp">${PRESETS.map((p, i) => `<span class="pbtn" data-preset="${i}" ${BTN}>${presetSvg(p, 26, 16)}${p.name || tr(p.key)}</span>`).join('')}</div>`;
+      <div class="onbp" role="group" aria-label="${tr('presets')}">${PRESETS.map((p, i) => `<span class="pbtn" data-preset="${i}" ${BTN}>${presetSvg(p, 28, 18)}${p.name || tr(p.key)}</span>`).join('')}</div>`;
   }
 }
 
-/** 설정의 드래그 배치 키를 사람이 읽는 이름으로. "none"(키 없이 끌기)이면 ''. */
+/** 설정의 드래그 배치 키를 해석: 'off' | 'none' | 정규화된 키 조합('Shift', 'Ctrl+Shift' 등). */
+function dragMode() {
+  const raw = String(S.cfg.drag_modifier ?? 'shift').trim().toLowerCase();
+  if (!raw || raw === 'none') return 'none';
+  if (raw === 'off' || raw === 'disabled') return 'off';
+  const parts = raw.split('+').map((s) => s.trim());
+  let mask = 0;
+  let valid = parts.length > 0;
+  for (const p of parts) {
+    if (p === 'shift') mask |= 1;
+    else if (p === 'ctrl' || p === 'control') mask |= 2;
+    else if (p === 'alt') mask |= 4;
+    else valid = false;
+  }
+  if (!valid || !mask) return 'Shift';
+  return [[2, 'Ctrl'], [4, 'Alt'], [1, 'Shift']].filter(([b]) => mask & b).map(([, n]) => n).join('+');
+}
+/** 설정의 드래그 배치 키를 사람이 읽는 이름으로. "none"(키 없이)이나 "off"(사용 안 함)이면 ''. */
 function dragKeyName() {
-  const m = String(S.cfg.drag_modifier || 'shift').toLowerCase();
-  return m === 'none' ? '' : prettyKey(m);
+  const m = dragMode();
+  return m === 'none' || m === 'off' ? '' : m;
 }
 /** 창을 영역에 놓는 방법 안내: 드래그 키(설정값대로) + 영역 단축키. */
 function dropHint() {
-  const key = dragKeyName();
+  const m = dragMode();
   const pattern = (S.cfg.hotkeys && S.cfg.hotkeys.zone) || '';
   const via = pattern.includes('{n}') ? ' ' + tr('hintSend', prettyKey(pattern.replace('{n}', tr('numWord')))) : '';
-  return (key ? tr('hintDrag', key) : tr('hintDragNone')) + via;
+  const drag = m === 'off' ? tr('hintDragOff') : m === 'none' ? tr('hintDragNone') : tr('hintDrag', m);
+  return drag + via;
 }
 /** 캔버스 아래 한 줄 도움말(지금 상황에 맞는 것 하나)과 상태 알약. */
 function renderHint() {
@@ -734,7 +773,31 @@ function renderHint() {
 /** 실행 인수가 쓰이지 않을 수 있는 설정: 인수 있음 + 떠 있는 창 재사용 + 창 제목 조건 없음. */
 const argsIgnored = (app) => !!(app && (app.args || '').trim() && app.reuse !== false && !(app.title || '').trim());
 let shownSel = null; // 오른쪽 목록에서 마지막으로 펼쳐 보인 영역(선택이 바뀔 때만 그 줄로 스크롤한다)
+let shownZone = null;
+let cardsDeferred = false;
+function cardHeader(z, i) {
+  const key = zoneHotkey(i);
+  const app = z.app;
+  const chip = testChip(i);
+  // 접힌 줄의 부제목: 창 제목 조건 · 실행 파일(인수가 있으면 파일 이름 + 인수). 길면 말줄임, 툴팁에 전체.
+  const file = app ? String(app.path).split(/[\\/]/).pop() : '';
+  const sub = app ? [app.title ? `“${app.title}”` : '', (app.args || '').trim() ? `${file} ${app.args.trim()}` : app.path].filter(Boolean).join(' · ') : tr('placeOnly');
+  return `<span class="nb">${i + 1}</span>${app ? appTile(app.path, 30) : noAppTile(30)}
+          <span class="zname"><b>${app ? esc(appName(app.path)) : tr('appNone')}</b><small title="${esc(sub)}">${esc(sub)}</small></span>
+          ${chip || keys(key)}`;
+}
+
+// Keep the active input and its IME composition alive during asynchronous updates.
+$('cards').addEventListener('focusout', () => {
+  if (cardsDeferred) requestAnimationFrame(() => {
+    if (cardsDeferred && !document.activeElement?.matches('#cards input')) renderCards();
+  });
+});
 function renderCards() {
+  if (reorder?.kind === 'card') {
+    reorder.dirtyCards = true;
+    return;
+  }
   const t = tpl();
   const hk = S.cfg.hotkeys || {};
   // "모두 실행" 키. 템플릿 전용 키(launch_hotkey)는 언제 눌러도 이 템플릿을 켜고 앱을 실행한다(main.rs on_hotkey).
@@ -753,6 +816,18 @@ function renderCards() {
     $('tmore').innerHTML = `${ic('chev')}<span>${tr('tplMore')}</span><small>${esc(sum)}</small>`;
     $('tmore').title = tr('tplMoreTip');
   }
+  if (folded && shownZone === t.zones[S.sel] && document.activeElement?.matches('#cards input')) {
+    for (const row of $('cards').querySelectorAll('[data-card]')) {
+      const i = +row.dataset.card;
+      if (!t.zones[i]) continue;
+      row.querySelector('.zhead').innerHTML = cardHeader(t.zones[i], i);
+      row.classList.toggle('fail', !!failOf(i));
+    }
+    cardsDeferred = true;
+    return;
+  }
+  cardsDeferred = false;
+  shownZone = folded ? t.zones[S.sel] : null;
   const top = panel.scrollTop;
   if (!t.zones.length) {
     setHTML($('cards'), `<div class="zempty">${tr('emptyCards')}</div>`);
@@ -761,14 +836,10 @@ function renderCards() {
   }
   const qi = (tip) => `<span class="qi" title="${esc(tip)}" aria-hidden="true">${ic('info')}</span>`;
   setHTML($('cards'), t.zones.map((z, i) => {
-    const key = zoneHotkey(i);
     const app = z.app;
     const on = i === S.sel;
-    const chip = testChip(i);
-    // 접힌 줄의 부제목: 창 제목 조건 · 실행 파일(인수가 있으면 파일 이름 + 인수). 길면 말줄임, 툴팁에 전체.
-    const file = app ? String(app.path).split(/[\\/]/).pop() : '';
-    const sub = app ? [app.title ? `“${app.title}”` : '', (app.args || '').trim() ? `${file} ${app.args.trim()}` : app.path].filter(Boolean).join(' · ') : tr('placeOnly');
-    const why = failOf(i);
+    const why = app && failOf(i);
+    const open = S.advOpen || !!app?.args?.trim() || !!app?.title?.trim() || app?.reuse === false || !!why;
     const whyText = why === 'launch' ? tr('whyLaunch') : why ? ((app.title || '').trim() ? tr('whyWinTitle', app.title.trim()) : app.reuse === false ? tr('whyWinNew') : tr('whyWin')) : '';
     const body = on ? `
       <div class="zbody">
@@ -776,20 +847,19 @@ function renderCards() {
           <span class="btn sm" data-pick="${i}" ${BTN} aria-haspopup="menu">${app ? tr('changeApp') : tr('setApp')}${ic('chev')}</span></div>
         ${why ? `<p class="warnl bad" role="note">${ic('alert')}<span>${esc(whyText)}</span><span class="btn sm" data-fix="${i}" ${BTN}>${tr('fixIt')}</span></p>` : ''}
         ${app ? `
-        <div class="fld"><div class="label">${tr('args')}</div><input class="inp" data-field="args" data-z="${i}" value="${esc(app.args || '')}" placeholder="${tr('argsPh')}" spellcheck="false"></div>
-        <div class="fld"><div class="label" title="${esc(tr('titleTip'))}">${tr('title')}${qi(tr('titleTip'))}</div><input class="inp" data-field="title" data-z="${i}" value="${esc(app.title || '')}" placeholder="${tr('titlePh')}" title="${esc(tr('titleTip'))}" spellcheck="false"></div>
-        <div class="rowt" title="${esc(tr('reuseTip'))}"><span class="toggle ${app.reuse !== false ? 'on' : ''}" data-reuse="${i}" tabindex="0" role="switch" aria-checked="${app.reuse !== false}" aria-label="${tr('reuse')}" aria-description="${esc(tr('reuseTip'))}"></span><div class="grow"><div>${tr('reuse')}${qi(tr('reuseTip'))}</div><div class="small mute">${tr('reuseSub')}</div></div></div>
-        <p class="warnl" data-argwarn="${i}" role="note" ${argsIgnored(app) ? '' : 'hidden'}>${ic('alert')}<span>${tr('argsWarn')}</span><span class="btn sm" data-reuse-off="${i}" ${BTN}>${tr('reuseOff')}</span></p>`
+        <button class="tmore advt" data-adv="${i}" aria-expanded="${open}" aria-controls="adv-${i}">${ic('chev')}<span>${tr('advOpts')}</span></button>
+        <div class="adv" id="adv-${i}" ${open ? '' : 'hidden'}>
+          <div class="fld"><label class="label" for="args-${i}">${tr('args')}</label><input id="args-${i}" class="inp" data-field="args" data-z="${i}" value="${esc(app.args || '')}" placeholder="${tr('argsPh')}" spellcheck="false"></div>
+          <div class="fld"><label class="label" for="title-${i}" title="${esc(tr('titleTip'))}">${tr('title')}${qi(tr('titleTip'))}</label><input id="title-${i}" class="inp" data-field="title" data-z="${i}" value="${esc(app.title || '')}" placeholder="${tr('titlePh')}" title="${esc(tr('titleTip'))}" spellcheck="false"></div>
+          <div class="rowt" title="${esc(tr('reuseTip'))}"><span class="toggle ${app.reuse !== false ? 'on' : ''}" data-reuse="${i}" tabindex="0" role="switch" aria-checked="${app.reuse !== false}" aria-label="${tr('reuse')}" aria-description="${esc(tr('reuseTip'))}"></span><div class="grow"><div>${tr('reuse')}${qi(tr('reuseTip'))}</div><div class="small mute">${tr('reuseSub')}</div></div></div>
+          <p class="warnl" data-argwarn="${i}" role="note" ${argsIgnored(app) ? '' : 'hidden'}>${ic('alert')}<span>${tr('argsWarn')}</span><span class="btn sm" data-reuse-off="${i}" ${BTN}>${tr('reuseOff')}</span></p>
+          </div>`
         : `<p class="note">${tr('noteNoApp')}</p>`}
         <div class="zfoot"><span class="tech">${tr('tech', tr('cells', z.w, z.h), pct(z.w, t.cols), pct(z.h, t.rows))}</span><span class="btn sm ghost danger" data-del="${i}" title="${tr('delZone')}" ${BTN}>${ic('trash')}<span class="t">${tr('delZone')}</span></span></div>
       </div>` : '';
     return `
       <div class="zrow card ${on ? 'on' : ''} ${why ? 'fail' : ''}" data-card="${i}" style="${zvars(i)}">
-        <div class="zhead" data-zh="${i}" ${pressed(on)} aria-expanded="${on}">
-          <span class="nb">${i + 1}</span>${app ? appTile(app.path, 30) : noAppTile(30)}
-          <span class="zname"><b>${app ? esc(appName(app.path)) : tr('appNone')}</b><small title="${esc(sub)}">${esc(sub)}</small></span>
-          ${chip || keys(key)}
-        </div>${body}
+        <div class="zhead" data-zh="${i}" ${BTN} aria-expanded="${on}">${cardHeader(z, i)}</div>${body}
       </div>`;
   }).join(''));
   panel.scrollTop = top;
@@ -863,6 +933,7 @@ function renderForm() {
   $('fill').setAttribute('aria-label', tr('fill'));
   $('fill').disabled = !!S.filling || !t.zones.length;
   $('test').setAttribute('aria-busy', S.testing);
+  renderNameErr();
 }
 
 /**
@@ -892,8 +963,10 @@ function renderStatus() {
     const known = !!savedName(t);
     cls = 'off';
     title = tr(known ? 'stOff' : 'stNew');
-    sub = tr(known ? 'stOffSub' : 'stNewSub', dragUse());
-    const busy = S.activating !== null;
+    sub = dragMode() === 'off'
+      ? tr(known ? 'stOffSubNoDrag' : 'stNewSubNoDrag')
+      : tr(known ? 'stOffSub' : 'stNewSub', dragUse());
+    const busy = S.activating !== null || !!saving;
     const label = busy ? `<span class="spin"></span>${tr('actBusy')}` : `${ic('play')}${tr(S.dirty || !known ? 'actSaveOn' : 'actOn')}`;
     btn = `<button class="btn sm primary" id="actBtn" ${busy ? 'disabled aria-busy="true"' : ''}>${label}</button>`;
   }
@@ -905,7 +978,7 @@ let activateTimer = 0;
 /** [이 템플릿 켜기] / [저장하고 켜기]. 트레이는 저장된 템플릿만 알므로, 저장할 것이 있으면 먼저 저장한다. */
 function activateCurrent() {
   const t = tpl();
-  if (S.activating !== null || S.active === null) return;
+  if (S.activating !== null || S.active === null || saving) return;
   if (S.dirty || !savedName(t)) {
     pendingActivate = t.name.trim();
     if (!save()) pendingActivate = null;
@@ -930,6 +1003,8 @@ $('tstat').addEventListener('click', (e) => {
 
 /** 아래 줄의 저장 상태 표시. */
 function renderFoot() {
+  $('save').disabled = !!saving;
+  $('save').setAttribute('aria-busy', String(!!saving));
   $('dirty').className = 'state ' + (S.dirty ? 'dirty' : 'clean');
   $('dirty').innerHTML = S.dirty ? `<i></i>${tr('unsaved')}` : `${ic('check')}${tr('savedState')}`;
 }
@@ -968,7 +1043,8 @@ function toast(text, isError, opts = {}) {
   text = String(text);
   const sticky = !!opts.action || (isError && text.includes('\n'));
   el.className = 'toast' + (isError ? ' err' : '') + (sticky ? ' sticky' : '');
-  el.setAttribute('role', isError ? 'alert' : 'status');
+  $('live').textContent = isError ? '' : text;
+  $('alert').textContent = isError ? text : '';
   el.innerHTML = `<span class="tic">${ic(isError ? 'alert' : 'check')}</span><span class="msg"></span>`
     + (opts.action ? `<button class="btn sm primary tact" data-toast-act="1">${esc(opts.action.label)}</button>` : '')
     + (sticky ? `<button class="x" data-toast-close="1" title="${tr('close')} (Esc)" aria-label="${tr('close')}">${ic('close')}</button>` : '');
@@ -1011,18 +1087,57 @@ function gridPos(e) {
   };
 }
 let drag = null;
+// A preview is not committed yet. Apply model-changing replies after mouseup
+// or rollback, so they cannot commit transient coordinates or replace a drag target.
+const pendingReplies = [];
+function deferReply(callback) {
+  if (!drag && !reorder) return false;
+  pendingReplies.push(callback);
+  return true;
+}
+function flushReplies() {
+  if (pendingReplies.length) queueMicrotask(() => {
+    if (!drag && !reorder) pendingReplies.splice(0).forEach((callback) => callback());
+  });
+}
 
 function showTip(e, text) {
-  const wrap = $('wrap').getBoundingClientRect();
+  const wrap = drag.wrap || (drag.wrap = $('wrap').getBoundingClientRect());
   const tip = $('tip');
-  tip.textContent = text;
-  tip.hidden = false;
-  tip.style.left = clamp(e.clientX - wrap.left + 16, 0, wrap.width - tip.offsetWidth) + 'px';
+  if (tip.hidden || tip.textContent !== text) {
+    tip.textContent = text;
+    tip.hidden = false;
+    drag.tipWidth = tip.offsetWidth;
+  }
+  tip.style.left = clamp(e.clientX - wrap.left + 16, 0, wrap.width - drag.tipWidth) + 'px';
   tip.style.top = clamp(e.clientY - wrap.top + 20, 0, wrap.height - 30) + 'px';
 }
 
+function setGuides(i) {
+  const grid = $('zones');
+  grid.querySelectorAll('.guide').forEach((el) => el.remove());
+  const t = tpl();
+  const z = t.zones[i];
+  if (!z) return;
+  const others = t.zones.filter((_, j) => j !== i);
+  const xs = [z.c, z.c + z.w].filter((x) => x > 0 && x < t.cols && others.some((o) => o.c === x || o.c + o.w === x));
+  const ys = [z.r, z.r + z.h].filter((y) => y > 0 && y < t.rows && others.some((o) => o.r === y || o.r + o.h === y));
+  const guides = (lines, dir) => lines.map((k) => `<i class="guide ${dir}" style="--k:${k}" aria-hidden="true"></i>`).join('');
+  grid.insertAdjacentHTML('beforeend', guides(xs, 'v') + guides(ys, 'h'));
+}
+
+function previewZone(zone) {
+  const el = drag.el;
+  el.style.gridColumn = `${zone.c + 1}/${zone.c + zone.w + 1}`;
+  el.style.gridRow = `${zone.r + 1}/${zone.r + zone.h + 1}`;
+  el.querySelector('.sz').innerHTML = sizeLabel(zone, tpl());
+  el.classList.toggle('mv', drag.type === 'move' && drag.moved);
+}
+
 $('zones').addEventListener('mousedown', (e) => {
-  if (e.button !== 0) return;
+  if (e.button !== 0 || drag || reorder) return;
+  stopCapture();
+  if (document.activeElement?.matches('input, select, .kcap')) document.activeElement.blur();
   closeMenu();
   closePops();
   const t = tpl();
@@ -1034,14 +1149,17 @@ $('zones').addEventListener('mousedown', (e) => {
     const changed = S.sel !== i;
     S.sel = i;
     drag = { type: handle ? 'resize' : 'move', handle: handle && handle.dataset.h, i, from: pos, orig: { ...t.zones[i] } };
-    if (changed || handle) {
+    if (changed) {
       renderZones();
       renderCards();
     }
+    drag.el = $('zones').querySelector(`.blk[data-z="${i}"]`);
+    if (handle) drag.el.classList.add('rz');
   } else {
+    const previous = S.sel;
     S.sel = null;
     const cell = { c: clamp(Math.floor(pos.col), 0, t.cols - 1), r: clamp(Math.floor(pos.row), 0, t.rows - 1) };
-    drag = { type: 'paint', start: cell, rect: { ...cell, w: 1, h: 1 } };
+    drag = { type: 'paint', previous, start: cell, rect: { ...cell, w: 1, h: 1 } };
     drag.rect.ok = fits(drag.rect, -1);
     $('zones').classList.add('dragging'); // 칠하는 동안만 격자선을 보인다
     renderZones(drag.rect);
@@ -1052,12 +1170,14 @@ $('zones').addEventListener('mousedown', (e) => {
 
 // 마우스 움직임은 화면을 그리는 주기(requestAnimationFrame)마다 마지막 것 하나만 처리한다.
 let moveEvent = null;
+let moveFrame = 0;
 document.addEventListener('mousemove', (e) => {
   if (!drag) return;
-  if (!moveEvent) requestAnimationFrame(flushMove);
+  if (!moveFrame) moveFrame = requestAnimationFrame(flushMove);
   moveEvent = e;
 });
 function flushMove() {
+  moveFrame = 0;
   const e = moveEvent;
   moveEvent = null;
   if (e && drag) dragMove(e);
@@ -1067,13 +1187,14 @@ function dragMove(e) {
   const t = tpl();
   const pos = gridPos(e);
   $('zones').classList.add('dragging');
+  drag.previewed = true;
   if (drag.type === 'paint') {
     $('onb').hidden = true;
     const c = clamp(Math.floor(pos.col), 0, t.cols - 1);
     const r = clamp(Math.floor(pos.row), 0, t.rows - 1);
     const rect = { c: Math.min(c, drag.start.c), r: Math.min(r, drag.start.r), w: Math.abs(c - drag.start.c) + 1, h: Math.abs(r - drag.start.r) + 1 };
     const old = drag.rect;
-    if (rect.c !== old.c || rect.r !== old.r || rect.w !== old.w || rect.h !== old.h) {
+    if (!sameRect(rect, old)) {
       rect.ok = fits(rect, -1);
       drag.rect = rect;
       setPaint(rect);
@@ -1089,20 +1210,20 @@ function dragMove(e) {
     const c = Math.floor(pos.col);
     const r = Math.floor(pos.row);
     const over = t.zones.findIndex((z, j) => j !== drag.i && c >= z.c && c < z.c + z.w && r >= z.r && r < z.r + z.h);
-    if (over >= 0) {
-      // 바꿀 상대가 달라질 때만 다시 그린다.
-      if (drag.swap !== over) {
-        Object.assign(zone, { c: o.c, r: o.r, w: o.w, h: o.h });
-        drag.swap = over;
-        renderZones(null, [drag.i, over]);
-        renderCards();
+    if (drag.swap !== over) {
+      $('zones').querySelectorAll('.swap').forEach((el) => el.classList.remove('swap'));
+      drag.swap = over;
+      if (over >= 0) {
+        Object.assign(zone, o);
+        drag.moved = false;
+        previewZone(zone);
+        drag.el.classList.remove('blocked');
+        drag.el.classList.add('swap');
+        $('zones').querySelector(`.blk[data-z="${over}"]`)?.classList.add('swap');
+        $('zones').querySelectorAll('.guide').forEach((el) => el.remove());
       }
-      return showTip(e, tr('swapTip', drag.i + 1, over + 1));
     }
-    if (drag.swap !== undefined && drag.swap !== null) {
-      drag.swap = null;
-      renderZones();
-    }
+    if (over >= 0) return showTip(e, tr('swapTip', drag.i + 1, over + 1));
     next = {
       c: clamp(o.c + Math.round(pos.col - drag.from.col), 0, t.cols - o.w),
       r: clamp(o.r + Math.round(pos.row - drag.from.row), 0, t.rows - o.h),
@@ -1116,23 +1237,44 @@ function dragMove(e) {
     if (drag.handle.includes('s')) bottom = clamp(Math.round(pos.row), top + 1, t.rows);
     next = { c: left, r: top, w: right - left, h: bottom - top };
   }
-  if (fits(next, drag.i) && (next.c !== zone.c || next.r !== zone.r || next.w !== zone.w || next.h !== zone.h)) {
+  const ok = fits(next, drag.i);
+  drag.el.classList.toggle('blocked', !ok);
+  if (!ok) return showTip(e, tr('overlapTip'));
+  if (!sameRect(zone, next)) {
     Object.assign(zone, next);
     drag.moved = true;
-    renderZones();
-    renderCards();
-    renderTabs();
+    previewZone(zone);
+    setGuides(drag.i);
   }
+  if (!drag.moved) $('tip').hidden = true;
   if (drag.moved) showTip(e, `${tr('cells', zone.w, zone.h)} · ${pct(zone.w, t.cols)} × ${pct(zone.h, t.rows)}`);
 }
 
-document.addEventListener('mouseup', () => {
-  if (!drag) return;
-  flushMove(); // 놓기 직전의 움직임이 아직 그려지지 않았으면 먼저 반영한다.
+function finishDrag() {
   const done = drag;
   drag = null;
+  moveEvent = null;
+  cancelAnimationFrame(moveFrame);
+  moveFrame = 0;
   $('tip').hidden = true;
   $('zones').classList.remove('dragging');
+  flushReplies();
+  return done;
+}
+
+function cancelDrag(redraw = true) {
+  if (!drag) return;
+  const done = finishDrag();
+  if (done.type === 'paint') S.sel = done.previous;
+  else Object.assign(tpl().zones[done.i], done.orig);
+  if (redraw) render();
+}
+
+document.addEventListener('mouseup', (e) => {
+  if (!drag || e.button !== 0) return;
+  cancelAnimationFrame(moveFrame);
+  flushMove();
+  const done = finishDrag();
   if (done.type === 'paint') {
     if (done.rect.ok) {
       const { c, r, w, h } = done.rect;
@@ -1140,13 +1282,16 @@ document.addEventListener('mouseup', () => {
       S.sel = tpl().zones.length - 1;
       popIn([S.sel]);
     }
-  } else if (done.type === 'move' && done.swap !== undefined && done.swap !== null) {
+  } else if (done.type === 'move' && done.swap >= 0) {
     // 두 영역의 자리(위치·크기)만 맞바꾼다. 번호와 앱은 각 영역을 따라간다.
     const [a, b] = [tpl().zones[done.i], tpl().zones[done.swap]];
     const place = ({ c, r, w, h }) => ({ c, r, w, h });
     const [pa, pb] = [place(done.orig), place(b)];
     Object.assign(a, pb);
     Object.assign(b, pa);
+  } else if (!done.moved && !done.el.classList.contains('blocked')) {
+    done.el.classList.remove('rz');
+    if (!done.previewed) return;
   }
   commit();
   render();
@@ -1268,56 +1413,84 @@ document.addEventListener('mousedown', (e) => {
 
 /** 탭 끌기: 잡은 탭은 커서를 따라 좌우로만 움직이고, 나머지 탭은 한 칸씩 미끄러져 자리를 내준다. 탭 크기는 변하지 않는다. */
 function dragTab(e) {
-  const tabs = reorderItems();
-  const { from, step } = reorder;
-  const dx = clamp(e.clientX - reorder.x, -from * step, (tabs.length - 1 - from) * step);
-  const to = clamp(from + Math.round(dx / step), 0, tabs.length - 1);
+  const { items, boxes, from } = reorder;
+  const picked = boxes[from];
+  const dx = clamp(e.clientX - reorder.x, boxes[0].left - picked.left, boxes.at(-1).right - picked.right);
+  let to = from;
+  if (dx < 0) {
+    while (to > 0 && picked.left + dx < boxes[to - 1].center) to--;
+  } else if (dx > 0) {
+    while (to < items.length - 1 && picked.right + dx > boxes[to + 1].center) to++;
+  }
+  const gap = boxes[1].left - boxes[0].right;
+  const step = picked.width + gap;
+  items[from].classList.add('lift');
+  items[from].style.transform = `translateX(${dx}px)`;
+  if (reorder.to === to) return;
   reorder.to = to;
-  tabs.forEach((el, i) => {
-    if (i === from) {
-      el.classList.add('lift');
-      el.style.transform = `translateX(${dx}px)`;
-    } else {
-      const shift = from < i && i <= to ? -step : to <= i && i < from ? step : 0;
-      el.classList.add('slide');
-      el.style.transform = `translateX(${shift}px)`;
-    }
+  items.forEach((el, i) => {
+    if (i === from) return;
+    const shift = from < i && i <= to ? -step : to <= i && i < from ? step : 0;
+    el.classList.add('slide');
+    el.style.transform = `translateX(${shift}px)`;
   });
 }
 
-// { kind: 'tab' | 'card', from, x, y, active, to, step(탭 한 칸 너비) }. 탭은 보이는 탭 기준 번호로 다룬다(숨은 탭 제외).
 let reorder = null;
-const reorderItems = () => [...document.querySelectorAll(reorder.kind === 'tab' ? '[data-tab]:not([hidden])' : '[data-card]')];
+let orderFrame = 0;
+function flushReorder() {
+  orderFrame = 0;
+  if (!reorder?.event) return;
+  const { items, from, event } = reorder;
+  reorder.event = null;
+  if (reorder.kind === 'tab') return dragTab(event);
+  const others = items.filter((_, i) => i !== from);
+  const before = others.filter((el) => {
+    const box = el.getBoundingClientRect();
+    return box.top + box.height / 2 < event.clientY;
+  }).length;
+  if (reorder.to === before) return;
+  reorder.to = before;
+  items.forEach((el) => el.classList.remove('ins-before', 'ins-after'));
+  items[from].classList.add('dragging');
+  if (before !== from && others.length) {
+    if (before < others.length) others[before].classList.add('ins-before');
+    else others.at(-1).classList.add('ins-after');
+  }
+}
+function cancelReorder() {
+  if (!reorder) return;
+  cancelAnimationFrame(orderFrame);
+  orderFrame = 0;
+  for (const el of reorder.items) {
+    el.classList.remove('ins-before', 'ins-after', 'dragging', 'lift', 'slide');
+    el.style.removeProperty('transform');
+  }
+  const { dirtyCards, items } = reorder;
+  reorder = null;
+  // Keep the header alive through click. A selection or move may redraw it first.
+  if (dirtyCards) requestAnimationFrame(() => {
+    if (items[0].isConnected) renderCards();
+  });
+  flushReplies();
+}
 
 document.addEventListener('mousemove', (e) => {
   if (!reorder) return;
   if (!reorder.active && Math.hypot(e.clientX - reorder.x, e.clientY - reorder.y) < 6) return;
   reorder.active = true;
-  if (reorder.kind === 'tab') return dragTab(e);
-  const items = reorderItems();
-  // 끌고 있는 것을 뺀 나머지 중, 가운데가 커서보다 앞에 있는 개수 = 새 위치.
-  const others = items.filter((_, i) => i !== reorder.from);
-  const before = others.filter((el) => {
-    const box = el.getBoundingClientRect();
-    return box.top + box.height / 2 < e.clientY;
-  }).length;
-  reorder.to = before;
-  items.forEach((el) => el.classList.remove('ins-before', 'ins-after', 'dragging'));
-  items[reorder.from].classList.add('dragging');
-  if (before !== reorder.from && others.length) {
-    if (before < others.length) others[before].classList.add('ins-before');
-    else others[others.length - 1].classList.add('ins-after');
-  }
+  reorder.event = e;
+  if (!orderFrame) orderFrame = requestAnimationFrame(flushReorder);
 });
-document.addEventListener('mouseup', () => {
-  if (!reorder) return;
-  let { kind, from, to, active } = reorder;
+document.addEventListener('mouseup', (e) => {
+  if (!reorder || e.button !== 0) return;
+  cancelAnimationFrame(orderFrame);
+  flushReorder();
+  let { kind, from, to, active, items } = reorder;
   if (kind === 'tab' && to !== undefined) {
-    // 보이는 탭 번호 → 전체 템플릿 번호
-    const vis = reorderItems().map((el) => +el.dataset.tab);
-    [from, to] = [vis[from], vis[to]];
+    [from, to] = [+items[from].dataset.tab, +items[to].dataset.tab];
   }
-  reorder = null;
+  cancelReorder();
   if (!active) return;
   if (to !== undefined && to !== from) {
     const list = kind === 'tab' ? S.tpls : tpl().zones;
@@ -1325,17 +1498,20 @@ document.addEventListener('mouseup', () => {
     if (kind === 'tab') {
       S.ti = to;
       S.act = movedIndex(S.act, from, to);
+      S.testTi = movedIndex(S.testTi, from, to);
     } else {
       S.sel = to;
     }
-    commit();
+    commit({ keepTest: kind === 'tab' });
   }
   render();
 });
 $('cards').addEventListener('mousedown', (e) => {
   const head = e.target.closest('.zhead');
-  if (e.button !== 0 || !head) return;
-  reorder = { kind: 'card', from: +head.closest('[data-card]').dataset.card, x: e.clientX, y: e.clientY };
+  if (e.button !== 0 || !head || drag || reorder) return;
+  const items = [...$('cards').querySelectorAll('[data-card]')];
+  if (items.length < 2) return;
+  reorder = { kind: 'card', items, from: +head.closest('[data-card]').dataset.card, x: e.clientX, y: e.clientY };
 });
 
 // ───────────── 템플릿·영역 편집 동작 ─────────────
@@ -1367,6 +1543,9 @@ function setGrid(cols, rows) {
 
 function applyPreset(p) {
   const t = tpl();
+  // A narrow custom grid may not have enough cells for this layout.
+  t.cols = Math.max(t.cols, new Set(p.zones.map(([x]) => x)).size);
+  t.rows = Math.max(t.rows, new Set(p.zones.map(([, y]) => y)).size);
   const apps = t.zones.map((z) => z.app);
   t.zones = p.zones.map(([x, y, w, h], i) => ({ ...toCells({ x, y, w, h }, t.cols, t.rows), app: apps[i] || null }));
   S.sel = null;
@@ -1375,10 +1554,11 @@ function applyPreset(p) {
   render();
 }
 
+let nextFresh = 0;
 function addTemplate() {
   let n = S.tpls.length + 1;
   while (S.tpls.some((t) => t.name === tr('newTplN', n))) n++;
-  S.tpls.push({ name: tr('newTplN', n), hotkey: '', launch: '', monitor: 0, cols: 12, rows: 6, zones: [], fresh: true }); // fresh: 아직 한 번도 저장 안 됨
+  S.tpls.push({ name: tr('newTplN', n), hotkey: '', launch: '', monitor: 0, cols: 12, rows: 6, zones: [], fresh: ++nextFresh }); // fresh: 아직 한 번도 저장 안 됨
   S.ti = S.tpls.length - 1;
   S.sel = null;
   commit();
@@ -1388,21 +1568,26 @@ function addTemplate() {
 }
 
 async function deleteTemplate(i) {
+  stopCapture();
   const t = S.tpls[i];
-  if (S.tpls.length < 2) return;
+  if (!t || S.tpls.length < 2) return;
   if (!(await ask({ title: tr('delTitle'), body: tr('confirmDel', t.name || tr('noName')), ok: tr('delOk'), danger: true }))) return;
   if (S.tpls[i] !== t) return; // 묻는 동안 목록이 바뀌었으면 그만둔다
   S.tpls.splice(i, 1);
   // 활성 템플릿을 지우면 첫 템플릿이 활성이 된다.
   S.act = S.act === i ? 0 : S.act > i ? S.act - 1 : S.act;
-  S.ti = Math.min(S.ti, S.tpls.length - 1);
+  if (i === S.testTi) resetTest();
+  else if (i < S.testTi) S.testTi -= 1;
+  if (i < S.ti) S.ti -= 1;
+  else S.ti = Math.min(S.ti, S.tpls.length - 1);
   S.sel = null;
-  commit();
+  commit({ keepTest: true });
   render();
 }
 
 function selectTab(index) {
-  if (index === S.ti) return;
+  if (index === S.ti || !S.tpls[index]) return;
+  stopCapture();
   // 탭은 mousedown에서 포커스를 가져가지 않으므로, 입력 중이던 칸(이름·인수 등)을 먼저 끝낸다.
   // 그대로 두면 change가 오지 않아 고친 내용이 기록되지 않고(닫을 때 확인도 없이 사라짐),
   // 포커스가 남은 이름 칸에 이전 템플릿 이름이 남아 새 템플릿에 덮어쓰인다.
@@ -1426,13 +1611,17 @@ $('delTpl').addEventListener('click', () => deleteTemplate(S.ti));
 // 탭은 누르는 순간 선택하고, 그대로 좌우로 끌면 순서를 바꾼다.
 $('tabs').addEventListener('mousedown', (e) => {
   const tab = e.target.closest('[data-tab]');
-  if (e.button !== 0 || !tab || e.target.closest('[data-close]')) return;
+  if (e.button !== 0 || !tab || drag || reorder || e.target.closest('[data-close]')) return;
   selectTab(+tab.dataset.tab);
   // 선택하면서 숨은 탭 구성이 바뀔 수 있으므로, 다시 그린 뒤의 보이는 탭에서 위치를 잰다.
   const all = [...document.querySelectorAll('[data-tab]:not([hidden])')];
   const from = all.findIndex((el) => +el.dataset.tab === S.ti);
-  const step = all.length > 1 ? all[1].getBoundingClientRect().left - all[0].getBoundingClientRect().left : 0;
-  reorder = { kind: 'tab', from, x: e.clientX, y: e.clientY, step };
+  if (all.length < 2 || from < 0) return;
+  const boxes = all.map((el) => {
+    const { left, right, width } = el.getBoundingClientRect();
+    return { left, right, width, center: (left + right) / 2 };
+  });
+  reorder = { kind: 'tab', items: all, boxes, from, x: e.clientX, y: e.clientY };
   e.preventDefault();
 });
 
@@ -1483,6 +1672,10 @@ $('bar').addEventListener('change', (e) => {
 });
 
 $('cards').addEventListener('click', (e) => {
+  if (e.target.closest('[data-adv]')) {
+    S.advOpen = !S.advOpen;
+    return renderCards();
+  }
   const del = e.target.closest('[data-del]');
   const pick = e.target.closest('[data-pick]');
   const reuse = e.target.closest('[data-reuse]');
@@ -1516,7 +1709,8 @@ $('cards').addEventListener('input', (e) => {
   const field = e.target.dataset.field;
   if (!field) return;
   const i = +e.target.dataset.z;
-  const app = tpl().zones[i].app;
+  const app = tpl().zones[i]?.app;
+  if (!app) return;
   app[field] = e.target.value;
   const warn = $('cards').querySelector(`[data-argwarn="${i}"]`);
   if (warn) warn.hidden = !argsIgnored(app);
@@ -1535,6 +1729,7 @@ function applyPath(el) {
   if (zone.app) zone.app.path = value;
   else zone.app = { path: value, args: '', reuse: true };
   commit();
+  shownZone = null;
   render();
 }
 $('cards').addEventListener('change', (e) => {
@@ -1566,7 +1761,7 @@ function openMenu(i) {
   send({ cmd: 'apps' }); // 목록을 새로 받아 오면 onApps가 메뉴를 다시 그린다.
   renderMenu();
   // 키보드로 열었으면 첫 항목으로 포커스를 옮겨 화살표·Enter로 고를 수 있게 한다.
-  if (keyActivated) $('menu').querySelector('.it').focus();
+  if (keyActivated) $('menu').querySelector('.it')?.focus();
 }
 /** `refocus`: 메뉴 안에 있던 포커스를 메뉴를 연 칸으로 돌려준다(Esc로 닫을 때). */
 function closeMenu(refocus) {
@@ -1596,18 +1791,20 @@ function renderMenu() {
   menu.style.left = clamp(box.right - menu.offsetWidth, 8, innerWidth - menu.offsetWidth - 8) + 'px';
   menu.style.top = (box.bottom + 4 + height > innerHeight - 8 ? Math.max(8, box.top - height - 4) : box.bottom + 4) + 'px';
 }
-function setApp(i, path, title) {
-  const zone = tpl().zones[i];
+function setApp(i, path, title, template = tpl()) {
+  const zone = template.zones[i];
   if (!zone) return;
   zone.app = path ? { path, args: '', reuse: true } : null;
   if (zone.app && title) zone.app.title = title;
-  S.sel = i;
+  if (template === tpl()) S.sel = i;
   commit();
   render();
 }
 /** 테스트에서 실패한 영역을 펼치고, 고칠 칸(실행 실패 → 경로, 창 못 찾음 → 창 제목 조건)에 포커스를 둔다. */
 function fixZone(i) {
-  if (!tpl().zones[i]) return;
+  if (!S.testFails?.[i] || !S.tpls[S.testTi]?.zones[i]?.app) return;
+  if (S.ti !== S.testTi) selectTab(S.testTi);
+  if (!failOf(i)) return;
   S.sel = i;
   render();
   const why = failOf(i);
@@ -1627,20 +1824,49 @@ $('tmore').addEventListener('click', () => {
   if (first) first.focus();
 });
 // [지금 배치 가져오기]: 지금 각 영역에 놓인 창의 프로그램을 받아 영역의 앱으로 넣는다(onFill).
+let nextRequest = 0;
+let fillTimer = 0;
+let testTimer = 0;
+let chipTimer = 0;
+let testRequest = null;
+let browseZone = null;
+function resetTest() {
+  clearTimeout(testTimer);
+  clearTimeout(chipTimer);
+  testRequest = null;
+  S.testing = false;
+  S.testDone = 0;
+  S.testFails = null;
+  S.testTi = -1;
+}
+function refreshTestChips() {
+  if (deferReply(refreshTestChips)) return;
+  renderZones();
+  renderCards();
+}
+function resetEditing() {
+  stopCapture();
+  cancelDrag(false);
+  cancelReorder();
+  closeMenu();
+  closeContext();
+  closePops();
+  resetTest();
+  clearTimeout(fillTimer);
+  S.filling = null;
+  browseZone = null;
+  for (const id of Object.keys(HOTKEY_FIELDS)) hkMsg[id] = null;
+  hideToast();
+}
 $('fill').addEventListener('click', () => {
   if (S.filling || !tpl().zones.length) return;
-  S.filling = { ti: S.ti };
-  send({ cmd: 'fill', template: toConfig(tpl()), gap: S.cfg.gap });
+  const request = ++nextRequest;
+  S.filling = { request, template: tpl(), zones: tpl().zones.map((zone) => ({ zone, before: JSON.stringify(zone) })) };
+  clearTimeout(fillTimer);
+  fillTimer = setTimeout(() => window.editor.onFill(null, request), 5000);
+  send({ cmd: 'fill', request, template: toConfig(tpl()), gap: +S.cfg.gap || 0 });
   renderForm();
-  // 응답이 없으면(브라우저 미리보기 등) 단추를 다시 풀어 준다.
-  setTimeout(() => {
-    if (S.filling) {
-      S.filling = null;
-      renderForm();
-    }
-  }, 5000);
 });
-let browseZone = null;
 $('menu').addEventListener('click', (e) => {
   const item = e.target.closest('[data-app]');
   if (!item) return;
@@ -1648,7 +1874,8 @@ $('menu').addEventListener('click', (e) => {
   const which = item.dataset.app;
   closeMenu(keyActivated); // 키보드로 골랐으면 포커스를 앱 선택 칸으로 돌려준다.
   if (which === 'browse') {
-    browseZone = zone;
+    if (browseZone) return;
+    browseZone = { template: tpl(), zone: tpl().zones[zone] };
     send({ cmd: 'browse' });
   } else {
     const app = which === 'none' ? null : S.apps[+which];
@@ -1699,16 +1926,23 @@ $('morepop').addEventListener('click', (e) => {
 
 const THEMES = [['auto', 'themeAuto', 'auto'], ['light', 'themeLight', 'sun'], ['dark', 'themeDark', 'moon']];
 function renderSettings() {
+  $('themeSeg').setAttribute('aria-label', tr('theme'));
   const pref = themePref();
   setHTML($('themeSeg'), THEMES.map(([v, key, icon]) => `<span data-theme-opt="${v}" ${pressed(pref === v)}>${ic(icon)}${tr(key)}</span>`).join(''));
   const hk = S.cfg.hotkeys || {};
   const zone = (hk.zone || '').includes('{n}') ? `${keys(prettyKey(hk.zone.replace('{n}', 1)))}<span class="mute">…</span>${keys(prettyKey(hk.zone.replace('{n}', 9)))}` : '';
-  const drop = dragKeyName() ? `${keys(dragKeyName())}<span class="mute">+</span><span>${tr('dragWin')}</span>` : `<span>${tr('dragWin')}</span>`;
+  const dm = dragMode();
+  const drop = dm === 'off'
+    ? `<span class="mute">${tr('dragOff')}</span>`
+    : dm === 'none'
+      ? `<span>${tr('dragWin')}</span>`
+      : `${keys(dm)}<span class="mute">+</span><span>${tr('dragWin')}</span>`;
   // 편집기 안에서만 쓰는 키: 구역 이동(F6), 무대 영역 옮기기·크기(화살표).
   const or = '<span class="mute">/</span>';
   const regions = `${keys('F6')}${or}${keys('Shift+F6')}`;
   const zoneEdit = `${keys('←↑→↓')}${or}${keys('Shift')}<span class="mute">+</span><span>${tr('kArrows')}</span>`;
-  $('gkeys').innerHTML = [['hkDrop', drop], ['hkLaunchAll', hk.launch ? keys(prettyKey(hk.launch)) : ''], ['hkNext', hk.next ? keys(prettyKey(hk.next)) : ''], ['hkZone', zone]]
+  $('gkeys').innerHTML = `<div class="pophd sm"><span>${tr('kGlobal')}</span></div>`
+    + [['hkDrop', drop], ['hkLaunchAll', hk.launch ? keys(prettyKey(hk.launch)) : ''], ['hkNext', hk.next ? keys(prettyKey(hk.next)) : ''], ['hkZone', zone]]
     .filter(([, v]) => v).map(([key, v]) => `<div class="sfl"><span>${tr(key)}</span><span class="kv">${v}</span></div>`).join('')
     + `<div class="msep"></div><div class="pophd sm"><span>${tr('kEditor')}</span></div>`
     + [['kRegions', regions], ['kZoneEdit', zoneEdit]].map(([key, v]) => `<div class="sfl"><span>${tr(key)}</span><span class="kv">${v}</span></div>`).join('');
@@ -1766,7 +2000,11 @@ $('titlebar').addEventListener('mousedown', (e) => {
 
 $('name').addEventListener('input', () => {
   tpl().name = $('name').value;
+  S.dirty = isDirty(snapshot());
   renderTabs();
+  renderStatus();
+  renderFoot();
+  renderNameErr();
 });
 $('name').addEventListener('change', commit);
 $('mons').addEventListener('click', (e) => {
@@ -1794,40 +2032,47 @@ function keyName(code) {
   return KEY_NAMES[code] || null;
 }
 /** 이 조합을 이미 쓰는 곳의 이름. `ti`번 템플릿의 `field` 칸 자신은 뺀다. 없으면 null. */
+function normalizeHotkey(combo) {
+  const parts = String(combo || '').toLowerCase().split('+').map((key) => key.trim().replace(/^control$/, 'ctrl'));
+  return [...new Set(parts)].sort().join('+');
+}
 function hotkeyOwner(combo, ti, field) {
   const hk = S.cfg.hotkeys || {};
-  if (combo === hk.launch) return tr('ownLaunch');
-  if (combo === hk.next) return tr('ownNext');
-  if ((hk.zone || '').includes('{n}') && Array.from({ length: 9 }, (_, n) => hk.zone.replace('{n}', n + 1)).includes(combo)) return tr('ownZone');
+  const key = normalizeHotkey(combo);
+  if (!key) return null;
+  const matches = (value) => key === normalizeHotkey(value);
+  if (matches(hk.launch)) return tr('ownLaunch');
+  if (matches(hk.next)) return tr('ownNext');
+  if (hk.zone?.includes('{n}') && Array.from({ length: 9 }, (_, n) => hk.zone.replace('{n}', n + 1)).some(matches)) return tr('ownZone');
   for (const [i, t] of S.tpls.entries()) {
     for (const [f, what] of [['hotkey', 'ownSwitch'], ['launch', 'ownTplLaunch']]) {
-      if (t[f] === combo && !(i === ti && f === field)) return tr(what, t.name);
+      if (matches(t[f]) && !(i === ti && f === field)) return tr(what, t.name.trim() || tr('noName'));
     }
   }
   return null;
+}
+function stopCapture(id = capturing) {
+  if (!capturing || capturing !== id) return;
+  capturing = null;
+  hkMsg[id] = null;
+  send({ cmd: 'capture', on: false });
+  renderForm();
 }
 for (const [id, field] of Object.entries(HOTKEY_FIELDS)) {
   const el = $(id);
   // 입력을 받는 동안만 전역 단축키를 잠시 꺼서, 이미 쓰이는 조합도 여기까지 들어오게 한다.
   const start = () => {
     if (capturing === id) return;
+    stopCapture();
     capturing = id;
     hkMsg[id] = null; // "Enter를 누른 다음…" 안내는 받기 시작하면 필요 없다
     send({ cmd: 'capture', on: true });
     renderForm();
   };
   // 입력 받기를 끝낸다. 포커스는 이 칸에 그대로 둔다(키보드로 이어서 Tab 이동할 수 있게).
-  const stop = () => {
-    if (capturing !== id) return;
-    capturing = null;
-    send({ cmd: 'capture', on: false });
-    renderForm();
-  };
-  // 포커스만으로는 받기 시작하지 않는다. Tab으로 지나가다 누른 Ctrl+S 같은 키가 단축키로 잡히면 안 된다.
-  // 마우스로 누르거나 Enter·Space를 누를 때만 받는다.
   el.addEventListener('click', start);
   el.addEventListener('blur', () => {
-    stop();
+    stopCapture(id);
     hotkeyError(id, '');
   });
   el.addEventListener('keydown', (e) => {
@@ -1856,7 +2101,7 @@ for (const [id, field] of Object.entries(HOTKEY_FIELDS)) {
     e.stopPropagation();
     if (e.key === 'Escape') {
       hotkeyError(id, '');
-      return stop();
+      return stopCapture(id);
     }
     if (plain && (e.key === 'Backspace' || e.key === 'Delete')) {
       tpl()[field] = '';
@@ -1871,7 +2116,8 @@ for (const [id, field] of Object.entries(HOTKEY_FIELDS)) {
     }
     hotkeyError(id, '');
     commit();
-    stop();
+    if (capturing === id) stopCapture(id);
+    else renderForm();
     renderTabs();
   });
 }
@@ -1913,6 +2159,19 @@ document.querySelector('.tcard').addEventListener('click', (e) => {
 
 // ───────────── 저장, 테스트, 닫기 ─────────────
 
+function nameProblem(t) {
+  const name = t.name.trim();
+  if (!name) return tr('needName');
+  return S.tpls.some((other) => t !== other && other.name.trim() === name) ? tr('dupName', name) : '';
+}
+function renderNameErr() {
+  const msg = nameProblem(tpl());
+  const box = $('nameErr');
+  if (box.textContent !== msg) box.textContent = msg;
+  box.hidden = !msg;
+  $('name').classList.toggle('bad', !!msg);
+  $('name').setAttribute('aria-invalid', String(!!msg));
+}
 function problem() {
   const names = new Set();
   for (const [i, t] of S.tpls.entries()) {
@@ -1926,6 +2185,8 @@ function problem() {
 }
 /** 저장을 요청했으면 true, 고칠 것이 있어 요청하지 못했으면 false. */
 function save() {
+  if (saving || externalBusy || dlgDone || drag || reorder) return false;
+  commitInput();
   const bad = problem();
   if (bad) {
     S.ti = bad[0];
@@ -1936,20 +2197,48 @@ function save() {
   }
   const templates = S.tpls.map(toConfig);
   const active = (templates[S.act] || templates[0]).name;
-  saving = { ...S.cfg, active, monitor_count: S.slots, templates };
-  savingKey = savedKeyOf(JSON.parse(snapshot()));
-  // 처음 저장하는 새 템플릿의 이름(보고 있는 것을 앞에). 저장 뒤 "지금 켜기"를 권한다.
-  savingNew = S.tpls.map((t, i) => [t, i]).filter(([t]) => t.fresh).sort(([, a], [, b]) => (b === S.ti) - (a === S.ti)).map(([t]) => t.name.trim());
-  send({ cmd: 'save', config: saving });
+  const fresh = S.tpls.filter((t) => t.fresh).sort((a, b) => (b === tpl()) - (a === tpl()));
+  saving = {
+    config: clone({ ...S.cfg, active, gap: +S.cfg.gap || 0, monitor_count: S.slots, templates }),
+    key: savedKeyOf(JSON.parse(snapshot())),
+    fresh: new Map(fresh.map((t) => [t.fresh, t.name.trim()])),
+  };
+  renderFoot();
+  renderStatus();
+  send({ cmd: 'save', config: saving.config });
   return true;
 }
-let saving = null; // 저장을 요청한 설정. 저장되면 다음 비교의 기준(S.base)이 된다.
-let savingKey = null; // 저장을 요청한 시점의 비교 열쇠(저장되면 savedKey가 된다)
-let savingNew = []; // 이번 저장에서 처음 저장하는 새 템플릿 이름들
+let saving = null;
+// A new template's token survives undo, rename and tab reordering, even during a save.
+function clearSavedFlags(fresh) {
+  if (!fresh.size) return;
+  const clear = (templates) => {
+    for (const t of templates) if (fresh.has(t.fresh)) delete t.fresh;
+  };
+  const clean = (snap) => {
+    if (!snap.includes('"fresh":')) return snap;
+    const data = JSON.parse(snap);
+    clear(data.tpls);
+    return JSON.stringify(data);
+  };
+  clear(S.tpls);
+  last = clean(last);
+  undoStack = undoStack.map(clean);
+  redoStack = redoStack.map(clean);
+}
+function commitInput() {
+  const active = document.activeElement;
+  if (active?.matches('input, textarea, select')) active.blur();
+  commit();
+}
 let closing = null; // 닫기 확인 대화상자를 띄운 동안(✕를 여러 번 눌러도 하나만)
 async function cancel() {
+  if (closing || dlgDone) return;
+  cancelDrag();
+  cancelReorder();
+  stopCapture();
+  commitInput();
   if (S.dirty) {
-    if (closing) return;
     closing = ask({ title: tr('closeTitle'), body: tr('confirmClose'), ok: tr('closeOk'), danger: true });
     const ok = await closing;
     closing = null;
@@ -1962,11 +2251,15 @@ $('cancel').addEventListener('click', cancel);
 $('test').addEventListener('click', () => {
   // 끝날 때(onTestDone)까지 버튼을 막는다. 여러 번 눌러 같은 앱이 겹쳐 뜨지 않게.
   if (S.testing || !tpl().zones.some((z) => z.app)) return;
+  resetTest();
+  // A later blur must not invalidate a result for the exact input we sent.
+  commit();
   S.testing = true;
   S.testTi = S.ti;
-  S.testDone = 0;
-  S.testFails = null;
-  send({ cmd: 'test', template: toConfig(tpl()), gap: S.cfg.gap });
+  const request = ++nextRequest;
+  testRequest = { request, template: tpl(), zones: tpl().zones.map((zone) => ({ zone, app: JSON.stringify(zone.app) })) };
+  testTimer = setTimeout(() => window.editor.onTestDone([0, 0, tr('testTimeout')], request), 30000);
+  send({ cmd: 'test', request, template: toConfig(tpl()), gap: +S.cfg.gap || 0 });
   renderForm();
   if (!drag) renderZones();
   renderCards();
@@ -2006,13 +2299,16 @@ function ask({ title, body, ok, cancel, danger }) {
       $('dlg').hidden = true;
       if (back && back.isConnected && back !== document.body) back.focus({ preventScroll: true });
       resolve(value);
+      queueMicrotask(drainExternal);
     };
   });
 }
 $('dlgOk').addEventListener('click', () => dlgDone && dlgDone(true));
 $('dlgNo').addEventListener('click', () => dlgDone && dlgDone(false));
 /** 대화상자가 떠 있는 동안의 키. 다른 단축키(Ctrl+S, Delete 등)는 막는다. */
+const ctrlOnly = (e) => e.ctrlKey && !e.altKey && !e.metaKey;
 function dlgKey(e) {
+  if (ctrlOnly(e) && ['KeyC', 'KeyA'].includes(e.code)) return;
   const btns = [$('dlgOk'), $('dlgNo')];
   if (e.key === 'Escape') {
     e.preventDefault();
@@ -2027,7 +2323,7 @@ function dlgKey(e) {
       e.preventDefault();
       btns[0].focus();
     }
-  } else if (e.ctrlKey || e.key === 'Delete' || e.key === 'F6') {
+  } else if (ctrlOnly(e) || e.key === 'Delete' || e.key === 'F6') {
     e.preventDefault();
   }
 }
@@ -2035,32 +2331,45 @@ function dlgKey(e) {
 // ───────────── 첫 실행 안내 ─────────────
 
 let introBack = null;
+let introUpgrade = false;
 /** `upgrade`: 처음 쓰는 사람의 3단계 대신 "이번 버전에서 바뀐 점"(설정 메뉴의 다시 보기는 늘 3단계). */
 function openIntro(upgrade = false) {
   closeMenu();
   closeContext();
   closePops();
+  introBack = document.activeElement;
+  introUpgrade = upgrade;
+  renderIntro();
+  $('intro').hidden = false;
+  $('introGo').focus();
+}
+function renderIntro() {
+  const upgrade = introUpgrade;
+  const refocus = document.activeElement === $('introGo');
   const hk = S.cfg.hotkeys || {};
   const zoneKeys = (hk.zone || '').includes('{n}') ? `${keys(prettyKey(hk.zone.replace('{n}', 1)))}<span class="mute">…</span>${keys(prettyKey(hk.zone.replace('{n}', 9)))}` : '';
-  const dropKeys = dragKeyName() ? `${keys(dragKeyName())}<span class="mute">+</span><span>${tr('dragWin')}</span>` : `<span>${tr('dragWin')}</span>`;
+  const dm = dragMode();
+  const dropKeys = dm === 'off'
+    ? ''
+    : dm === 'none'
+      ? `<span>${tr('dragWin')}</span>`
+      : `${keys(dm)}<span class="mute">+</span><span>${tr('dragWin')}</span>`;
   const step = (n, title, body, extra = '') => `<li><span class="inum">${n}</span><div><b>${title}</b><small>${body}</small>${extra}</div></li>`;
   $('intro').innerHTML = `
     <div class="icard" role="dialog" aria-labelledby="introT" aria-describedby="introL">
       <div class="ihd"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="3" width="11" height="18" rx="3" fill="#1A6FE0"/><rect x="15" y="3" width="7" height="8" rx="2.2" fill="#4E9BFF"/><rect x="15" y="13" width="7" height="8" rx="2.2" fill="#F28C28"/></svg>
-        <div><h2 id="introT">${tr(upgrade ? 'newT' : 'introTitle')}</h2><p id="introL">${tr(upgrade ? 'newLead' : 'introLead')}</p></div></div>
+        <div><h2 id="introT">${upgrade ? tr('newT', esc(INIT.version || '0.9.0')) : tr('introTitle')}</h2><p id="introL">${tr(upgrade ? 'newLead' : 'introLead')}</p></div></div>
       <ol class="isteps">${upgrade ? `
         ${step(1, tr('newS1T'), tr('newS1'))}
         ${step(2, tr('newS2T'), tr('newS2'))}
         ${step(3, tr('newS3T'), tr('newS3'))}` : `
         ${step(1, tr('introS1T'), tr('introS1'))}
         ${step(2, tr('introS2T'), tr('introS2'))}
-        ${step(3, tr('introS3T'), esc(dropHint()), `<span class="ikeys">${dropKeys}${zoneKeys ? `<span class="mute">·</span>${zoneKeys}` : ''}</span>`)}`}
+        ${step(3, tr('introS3T'), esc(dropHint()), `<span class="ikeys">${[dropKeys, zoneKeys].filter(Boolean).join('<span class="mute">·</span>')}</span>`)}`}
       </ol>
       <div class="ift"><button class="btn primary" id="introGo">${tr('introGo')}</button></div>
     </div>`;
-  $('intro').hidden = false;
-  introBack = document.activeElement;
-  $('introGo').focus();
+  if (refocus) $('introGo').focus({ preventScroll: true });
 }
 function closeIntro() {
   if ($('intro').hidden) return;
@@ -2075,6 +2384,10 @@ $('intro').addEventListener('click', (e) => {
 });
 /** 안내가 떠 있을 때: Esc로 닫고, 안내 안에 포커스가 있으면 Tab을 [시작하기]에 둔다. 처리했으면 true. */
 function introKey(e) {
+  if (e.key === 'F6') {
+    e.preventDefault();
+    return true;
+  }
   if (e.key === 'Escape') {
     e.preventDefault();
     closeIntro();
@@ -2138,10 +2451,11 @@ function zoneKey(e, i) {
       renderZones();
       renderCards();
       renderTabs();
+      renderBar();
     }
     return true;
   }
-  if ((e.key === 'Enter' || e.key === ' ') && !e.ctrlKey && !e.altKey) {
+  if ((e.key === 'Enter' || e.key === ' ') && !e.ctrlKey && !e.altKey && !e.metaKey) {
     e.preventDefault();
     if (!e.repeat && S.sel !== i) {
       S.sel = i;
@@ -2150,7 +2464,7 @@ function zoneKey(e, i) {
     }
     return true;
   }
-  if (e.key === 'Delete' && !e.ctrlKey && !e.altKey) {
+  if (e.key === 'Delete' && !e.ctrlKey && !e.altKey && !e.metaKey) {
     e.preventDefault();
     deleteZone(i);
     // 지운 자리의 다음 영역(없으면 마지막 영역)으로 포커스를 옮긴다.
@@ -2166,49 +2480,69 @@ function zoneKey(e, i) {
   return false;
 }
 
+function cancelGestures() {
+  cancelDrag();
+  cancelReorder();
+  stopCapture();
+}
+window.addEventListener('blur', cancelGestures);
 document.addEventListener('keydown', (e) => {
-  // 확인 대화상자가 떠 있으면 그 안의 키만 받는다.
+  if (e.isComposing) return;
   if (!$('dlg').hidden) return dlgKey(e);
-  if (!$('intro').hidden && introKey(e)) return;
-  const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName);
-  if (e.ctrlKey && e.code === 'KeyS') {
-    e.preventDefault();
-    if (typing) e.target.blur();
-    return save();
-  }
-  if (e.key === 'F6') {
-    e.preventDefault();
-    return cycleRegion(e.shiftKey ? -1 : 1);
-  }
-  if (e.key === 'Escape' && (!$('settings').hidden || !$('morepop').hidden)) {
-    const back = !$('settings').hidden ? $('gear') : $('more');
-    closePops();
-    return back.focus();
-  }
-  // 팝오버(설정, 숨은 탭, 앱 선택) 안에서는 Tab이 밖으로 나가지 않고 안에서 돈다. 닫기는 Esc.
-  const trap = e.key === 'Tab' && e.target instanceof Element && e.target.closest('#settings, #morepop, #menu');
-  if (trap) {
-    const items = [...trap.querySelectorAll('select, input, button, [tabindex="0"]')].filter((x) => !x.disabled && x.offsetParent !== null);
-    if (items.length) {
-      e.preventDefault();
-      const at = items.indexOf(e.target);
-      items[(at + (e.shiftKey ? -1 : 1) + items.length) % items.length].focus();
-    }
+  if (drag || reorder) {
+    if (e.key === 'Escape') cancelGestures();
+    if (!e.altKey && !e.metaKey) e.preventDefault();
     return;
   }
   const el = e.target instanceof Element ? e.target : document.body;
-  // 묶음(탭 줄, 도구 줄, 모니터, 영역 목록) 안에서 화살표로 이웃 항목으로. 도구 줄의 숫자 칸에서도 ←/→로 빠져나간다.
+  const typing = el.matches('input, textarea, select');
+  const ctrl = ctrlOnly(e);
+  if (ctrl && e.code === 'KeyC' && !window.getSelection()?.isCollapsed) return;
+  const popup = document.querySelector('.pop:not([hidden])');
+  if (popup) {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      if (popup === $('ctx')) return closeContext(true);
+      if (popup === $('menu')) return closeMenu(true);
+      const back = popup === $('settings') ? $('gear') : $('more');
+      closePops();
+      return back.focus();
+    }
+    if (e.key === 'Tab') {
+      e.preventDefault();
+      const items = [...popup.querySelectorAll('select, input, button, [tabindex="0"], .it:not(.off)')]
+        .filter((x) => !x.disabled && !x.matches('.off, [aria-disabled="true"]') && x.offsetParent !== null);
+      if (items.length) {
+        const index = items.indexOf(el);
+        const at = index < 0 && e.shiftKey ? 0 : index;
+        items[(at + (e.shiftKey ? -1 : 1) + items.length) % items.length].focus();
+      }
+      return;
+    }
+    if (e.key === 'F6' || (ctrl && e.code === 'KeyS')) e.preventDefault();
+    if (!popup.contains(el)) return;
+  } else {
+    if (!$('intro').hidden && introKey(e)) return;
+    if (ctrl && e.code === 'KeyS') {
+      e.preventDefault();
+      return save();
+    }
+    if (e.key === 'F6') {
+      e.preventDefault();
+      return cycleRegion(e.shiftKey ? -1 : 1);
+    }
+  }
   if (roveKey(e, el)) return;
   if (typing) return;
   // 탭에서 Delete(또는 Ctrl+W): 확인 대화상자를 거쳐 템플릿을 지운다.
-  if (el.matches('[data-tab]') && ((e.key === 'Delete' && !e.ctrlKey && !e.altKey) || (e.ctrlKey && e.code === 'KeyW'))) {
+  if (el.matches('[data-tab]') && ((e.key === 'Delete' && !e.ctrlKey && !e.altKey && !e.metaKey) || (ctrl && e.code === 'KeyW'))) {
     e.preventDefault();
     return deleteTemplate(+el.dataset.tab);
   }
   if (el.matches('#zones .blk') && zoneKey(e, +el.dataset.z)) return;
   // 키보드로 누르기: 버튼 역할을 하는 요소(div·span)에서 Enter나 Space.
   const role = el.getAttribute('role');
-  if ((e.key === 'Enter' || e.key === ' ') && /^(button|switch|menuitem)$/.test(role || '') && el.tagName !== 'BUTTON') {
+  if ((e.key === 'Enter' || e.key === ' ') && /^(button|switch|menuitem)$/.test(role || '') && el.tagName !== 'BUTTON' && !el.matches('.kcap')) {
     e.preventDefault();
     if (e.repeat) return;
     if (el.matches('[data-tab]')) return selectTab(+el.dataset.tab);
@@ -2231,43 +2565,56 @@ document.addEventListener('keydown', (e) => {
     return;
   }
   // 복사·잘라내기: 선택한 영역, 없으면 키보드 포커스가 있는 영역.
+  if (popup) return;
   const target = S.sel !== null ? S.sel : focusedBlk();
-  if (e.ctrlKey && target !== null && (e.code === 'KeyC' || e.code === 'KeyX')) {
+  if (ctrl && target !== null && (e.code === 'KeyC' || e.code === 'KeyX')) {
     e.preventDefault();
     return e.code === 'KeyC' ? copyZone(target) : cutZone(target);
   }
-  if (e.ctrlKey && e.code === 'KeyV') {
+  if (ctrl && e.code === 'KeyV') {
     e.preventDefault();
     return pasteZone(null);
   }
   if (e.key === 'Escape') {
-    if (!$('ctx').hidden) return closeContext(true);
-    if (menuZone !== null) return closeMenu(true);
     if (!$('toast').hidden && $('toast').classList.contains('sticky')) return hideToast();
     S.sel = null;
     renderZones();
     renderCards();
-  } else if (e.key === 'Delete' && (S.sel !== null || document.activeElement?.matches('.zhead'))) {
-    // 키보드 포커스가 놓인 영역 줄, 없으면 선택한 영역을 지운다.
-    deleteZone(document.activeElement?.matches('.zhead') ? +document.activeElement.dataset.zh : S.sel);
-  } else if (e.ctrlKey && e.code === 'KeyZ') {
+  } else if (e.key === 'Delete' && !e.ctrlKey && !e.altKey && !e.metaKey && (S.sel !== null || el.matches('.zhead'))) {
+    e.preventDefault();
+    const head = el.matches('.zhead');
+    const i = head ? +el.dataset.zh : S.sel;
+    deleteZone(i);
+    if (head) {
+      const rows = roveItems('cards');
+      (rows[Math.min(i, rows.length - 1)] || $('name')).focus();
+    }
+  } else if (ctrl && e.code === 'KeyZ') {
     e.preventDefault();
     e.shiftKey ? redo() : undo();
-  } else if (e.ctrlKey && e.code === 'KeyY') {
+  } else if (ctrl && e.code === 'KeyY') {
     e.preventDefault();
     redo();
   }
 });
 document.addEventListener('contextmenu', (e) => e.preventDefault());
-window.addEventListener('resize', () => {
-  fitTabs();
-  closeMenu();
-  closeContext();
-  closePops();
-  renderHint(); // 선택 안내는 창 너비에 맞춰 긴/짧은 문구를 고른다
-});
-// 무대 크기가 바뀌면(창 크기, 힌트 줄 등) 칸 간격을 다시 잰다.
-new ResizeObserver(() => layout()).observe($('host'));
+let resizeFrame = 0;
+function scheduleResize() {
+  if (resizeFrame) return;
+  resizeFrame = requestAnimationFrame(() => {
+    resizeFrame = 0;
+    if (drag) drag.wrap = null;
+    cancelReorder();
+    fitTabs();
+    closeMenu();
+    closeContext();
+    closePops();
+    layout();
+    renderHint();
+  });
+}
+window.addEventListener('resize', scheduleResize);
+new ResizeObserver(scheduleResize).observe($('host'));
 
 /**
  * 다시 불러오기를 거절했을 때: 바깥에서 바뀐 설정 `ext`를 받되, 편집기에서 직접 바꾼 값
@@ -2316,7 +2663,7 @@ function keepEdits(ext) {
     if (lang(o.language) === before.language && outside.language !== before.language) o.language = outside.language;
     if (theme(o.theme) === before.theme && outside.theme !== before.theme) o.theme = outside.theme;
     if (o.slots === before.slots && outside.slots !== before.slots) o.slots = outside.slots;
-    o.slots = Math.max(o.slots, ...o.tpls.map((t) => t.monitor || 0));
+    o.slots = Math.max(1, o.slots, ...o.tpls.map((t) => t.monitor || 0));
     return o;
   };
   const now = merge(JSON.parse(snapshot()));
@@ -2332,132 +2679,19 @@ function keepEdits(ext) {
 }
 
 // 창 프로세스(Rust)가 부르는 함수들.
-window.editor = {
-  onApps(list) {
-    S.apps = list;
-    renderMenu();
-  },
-  /** 지금 영역에 놓인 창 목록([{ zone, path, title }]). null이면 읽지 못함. */
-  onFill(list) {
-    const at = S.filling;
-    S.filling = null;
-    const t = at && S.tpls[at.ti];
-    if (!t || !Array.isArray(list)) {
-      renderForm();
-      return toast(tr('fillErr'), true);
-    }
-    const changed = [];
-    for (const f of list) {
-      const zone = t.zones[+f.zone];
-      if (!zone || !f.path) continue;
-      const same = zone.app && String(zone.app.path).toLowerCase() === String(f.path).toLowerCase();
-      if (same && (!f.title || zone.app.title === f.title)) continue;
-      // 같은 프로그램이면 인수·재사용 같은 세부 설정은 지킨다.
-      if (same) zone.app.title = f.title;
-      else zone.app = f.title ? { path: f.path, args: '', reuse: true, title: f.title } : { path: f.path, args: '', reuse: true };
-      changed.push(+f.zone + 1);
-    }
-    if (!changed.length) {
-      renderForm();
-      return toast(list.length ? tr('fillSame') : tr('fillNone'), !list.length);
-    }
-    commit();
-    render();
-    toast(tr('fillDone', changed.join(', ')));
-  },
-  onBrowse(path) {
-    if (path && browseZone !== null) setApp(browseZone, path);
-    browseZone = null;
-  },
-  /** 나중에 얻은 앱 아이콘(경로 → data URL). 합친 뒤 아이콘이 보이는 곳을 다시 그린다. */
-  onIcons(map) {
-    Object.assign(S.icons, lowerKeys(map));
-    if (!drag) renderZones();
-    renderCards();
-    renderMenu();
-  },
-  /** 창 상태가 바뀜(최대화·복원, 포커스). 포커스를 다시 얻으면 트레이 상태(켜진 템플릿)를 다시 묻는다. */
-  onWindowState(state) {
-    const was = S.win.focused;
-    S.win = { maximized: !!(state && state.maximized), focused: !state || state.focused !== false };
-    renderWinState();
-    if (!was && S.win.focused) send({ cmd: 'active' });
-  },
-  /** 트레이가 지금 모니터마다 쓰는 템플릿([{ mon, name }]). null이면 트레이가 떠 있지 않다. */
-  onActive(list) {
-    const want = S.activating;
-    S.active = Array.isArray(list) ? list.filter((a) => a && typeof a.name === 'string') : null;
-    S.activating = null;
-    clearTimeout(activateTimer);
-    renderTabs();
-    renderForm();
-    renderHint();
-    if (want && Array.isArray(S.active) && S.active.some((a) => a.name === want)) toast(tr('turnedOn', want));
-  },
-  onSaved() {
-    if (saving) S.base = clone(saving);
-    if (savingKey) savedKey = savingKey;
-    // 저장 요청 뒤에 더 고쳤으면 그 변경은 아직 저장되지 않은 것이다.
-    S.dirty = isDirty(snapshot());
-    for (const t of S.tpls) delete t.fresh;
-    last = snapshot();
-    saving = null;
-    savingKey = null;
-    renderFoot();
-    renderTabs();
-    renderForm();
-    renderHint();
-    saveFx();
-    const fresh = savingNew;
-    savingNew = [];
-    // "저장하고 켜기": 저장이 끝났으니 이제 켠다(트레이는 저장된 이름만 안다).
-    if (pendingActivate) {
-      const name = pendingActivate;
-      pendingActivate = null;
-      toast(tr('saved'));
-      return sendActivate(name);
-    }
-    // 처음 저장한 새 템플릿은 저장만으로는 켜지지 않는다. [지금 켜기]를 붙여 닫을 때까지 둔다.
-    const off = fresh.filter((n) => !(Array.isArray(S.active) && S.active.some((a) => a.name === n)));
-    if (off.length && S.active !== null) return toast(tr('savedOff', off[0]), false, { action: { label: tr('actNow'), run: () => sendActivate(off[0]) } });
-    toast(tr('saved'));
-  },
-  onSaveError(message) {
-    saving = null;
-    savingKey = null;
-    savingNew = [];
-    pendingActivate = null;
-    toast(message, true);
-  },
-  /**
-   * `error`가 있으면 테스트를 시작하지도 못한 것이다. `fails`(새 형식): [{ zone(0부터), why: 'launch' | 'window' }].
-   * 예전 형식([placed, failed, error])도 받는다.
-   */
-  onTestDone([placed, failed, error, fails]) {
-    S.testing = false;
-    const list = !error && Array.isArray(fails) ? fails.filter((f) => f && Number.isInteger(+f.zone)) : [];
-    S.testFails = list.length ? Object.fromEntries(list.map((f) => [+f.zone, f.why === 'launch' ? 'launch' : 'window'])) : null;
-    // 모두 성공했을 때만 앱이 있는 영역에 잠깐 "배치됨"을 띄운다.
-    S.testDone = !error && !failed && placed ? Date.now() : 0;
-    if (S.testDone) setTimeout(() => {
-      if (!drag) renderZones();
-      renderCards();
-    }, 2700);
-    renderForm();
-    if (!drag) renderZones();
-    renderCards();
-    if (error) return toast(tr('testErr', error), true);
-    if (list.length) {
-      // 어느 영역이 왜 실패했는지 적는다: "1개 배치 — 영역 3: 창을 찾지 못했습니다".
-      const why = list.map((f) => tr(f.why === 'launch' ? 'failLaunch' : 'failWin', +f.zone + 1)).join(' · ');
-      const first = Math.min(...list.map((f) => +f.zone));
-      return toast((placed ? tr('testPlaced', placed) + ' — ' : '') + why, true, { action: { label: tr('fixIt'), run: () => fixZone(first) } });
-    }
-    toast(failed ? tr('testFail', placed, failed) : tr('testOk', placed), failed > 0);
-  },  onCloseRequest: cancel,
-  /** 편집기가 열려 있는 동안 트레이 메뉴에서 설정 파일이 바뀌었다(배치 저장, 켜질 때 앱 묶음 실행, 언어). */
-  async onExternalChange(cfg) {
+let queuedExternal = null;
+let externalBusy = false;
+async function drainExternal() {
+  if (externalBusy || !queuedExternal || saving || dlgDone) return;
+  externalBusy = true;
+  try {
+    cancelGestures();
+    commitInput();
+    resetEditing();
     const reload = !S.dirty || (await ask({ title: tr('reloadTitle'), body: tr('confirmReload'), ok: tr('reloadOk'), cancel: tr('reloadKeep'), danger: true }));
+    // Changes arriving while the decision is pending supersede the earlier file.
+    const cfg = queuedExternal;
+    queuedExternal = null;
     if (!reload) {
       // 편집 중인 화면은 그대로 두되, 편집기에서 직접 바꾸지 않은 설정은 바깥 값을 받아 둔다(저장할 때 되돌리지 않도록).
       keepEdits(cfg);
@@ -2472,7 +2706,7 @@ window.editor = {
       sel: null,
       dirty: false,
       base: clone(cfg),
-      slots: Math.max(S.slots, cfg.monitor_count || 0, ...cfg.templates.map((t) => t.monitor || 0)),
+      slots: slotsOf(cfg),
     });
     undoStack = [];
     redoStack = [];
@@ -2480,6 +2714,175 @@ window.editor = {
     savedKey = savedKeyOf(JSON.parse(last));
     render();
     toast(tr('reloaded'));
+  } finally {
+    externalBusy = false;
+    if (queuedExternal) queueMicrotask(drainExternal);
+  }
+}
+
+window.editor = {
+  onApps(list) {
+    S.apps = list;
+    renderMenu();
+  },
+  /** 지금 영역에 놓인 창 목록([{ zone, path, title }]). null이면 읽지 못함. */
+  onFill(list, request) {
+    const at = S.filling;
+    if (!at || (request != null && at.request !== request)) return;
+    clearTimeout(fillTimer);
+    if (deferReply(() => window.editor.onFill(list, at.request))) return;
+    S.filling = null;
+    const t = at.template;
+    if (!S.tpls.includes(t)) return renderForm();
+    if (!Array.isArray(list)) {
+      renderForm();
+      return toast(tr('fillErr'), true);
+    }
+    const changed = [];
+    for (const f of list) {
+      const target = at.zones[+f.zone];
+      if (!target || !f.path) continue;
+      const { zone, before } = target;
+      const i = t.zones.indexOf(zone);
+      if (i < 0 || JSON.stringify(zone) !== before) continue;
+      const same = zone.app && String(zone.app.path).toLowerCase() === String(f.path).toLowerCase();
+      if (same && (!f.title || zone.app.title === f.title)) continue;
+      // 같은 프로그램이면 인수·재사용 같은 세부 설정은 지킨다.
+      if (same) zone.app.title = f.title;
+      else zone.app = f.title ? { path: f.path, args: '', reuse: true, title: f.title } : { path: f.path, args: '', reuse: true };
+      changed.push(i + 1);
+    }
+    if (!changed.length) {
+      renderForm();
+      return toast(list.length ? tr('fillSame') : tr('fillNone'), !list.length);
+    }
+    commit();
+    render();
+    toast(tr('fillDone', changed.join(', '), changed.length));
+  },
+  onBrowse(path) {
+    const target = browseZone;
+    if (target && deferReply(() => {
+      if (browseZone === target) window.editor.onBrowse(path);
+    })) return;
+    browseZone = null;
+    if (!path || !target || !S.tpls.includes(target.template)) return;
+    const i = target.template.zones.indexOf(target.zone);
+    if (i >= 0) setApp(i, path, null, target.template);
+  },
+  /** 나중에 얻은 앱 아이콘(경로 → data URL). 합친 뒤 아이콘이 보이는 곳을 다시 그린다. */
+  onIcons(map) {
+    const icons = lowerKeys(map);
+    Object.assign(S.icons, icons);
+    for (const tile of document.querySelectorAll('.gt[data-icon]')) {
+      const url = icons[tile.dataset.icon];
+      if (!url) continue;
+      const image = document.createElement('img');
+      image.alt = '';
+      image.draggable = false;
+      image.src = url;
+      tile.classList.add('img');
+      tile.replaceChildren(image);
+    }
+  },
+  /** 창 상태가 바뀜(최대화·복원, 포커스). 포커스를 다시 얻으면 트레이 상태(켜진 템플릿)를 다시 묻는다. */
+  onWindowState(state) {
+    const was = S.win.focused;
+    S.win = { maximized: !!(state && state.maximized), focused: !state || state.focused !== false };
+    renderWinState();
+    if (!S.win.focused) cancelGestures();
+    if (!was && S.win.focused) send({ cmd: 'active' });
+  },
+  /** 트레이가 지금 모니터마다 쓰는 템플릿([{ mon, name }]). null이면 트레이가 떠 있지 않다. */
+  onActive(list) {
+    if (deferReply(() => window.editor.onActive(list))) return;
+    const want = S.activating;
+    S.active = Array.isArray(list) ? list.filter((a) => a && typeof a.name === 'string') : null;
+    S.activating = null;
+    clearTimeout(activateTimer);
+    renderTabs();
+    renderForm();
+    renderHint();
+    if (want && Array.isArray(S.active) && S.active.some((a) => a.name === want)) toast(tr('turnedOn', want));
+  },
+  onSaved() {
+    if (!saving) return;
+    if (deferReply(() => window.editor.onSaved())) return;
+    const saved = saving;
+    saving = null;
+    S.base = saved.config;
+    savedKey = saved.key;
+    clearSavedFlags(saved.fresh);
+    S.dirty = isDirty(snapshot());
+    renderFoot();
+    renderTabs();
+    renderForm();
+    renderHint();
+    saveFx();
+    queueMicrotask(drainExternal);
+    const fresh = [...saved.fresh.values()];
+    if (pendingActivate) {
+      const name = pendingActivate;
+      pendingActivate = null;
+      toast(tr('saved'));
+      return sendActivate(name);
+    }
+    // 처음 저장한 새 템플릿은 저장만으로는 켜지지 않는다. [지금 켜기]를 붙여 닫을 때까지 둔다.
+    const off = fresh.filter((n) => !(Array.isArray(S.active) && S.active.some((a) => a.name === n)));
+    if (off.length && S.active !== null) return toast(tr('savedOff', off[0]), false, { action: { label: tr('actNow'), run: () => sendActivate(off[0]) } });
+    toast(tr('saved'));
+  },
+  onSaveError(message) {
+    if (!saving) return;
+    saving = null;
+    pendingActivate = null;
+    renderFoot();
+    renderStatus();
+    queueMicrotask(drainExternal);
+    toast(message, true);
+  },
+  /**
+   * `error`가 있으면 테스트를 시작하지도 못한 것이다. `fails`(새 형식): [{ zone(0부터), why: 'launch' | 'window' }].
+   * 예전 형식([placed, failed, error])도 받는다.
+   */
+  onTestDone(result, request) {
+    const at = testRequest;
+    if (!at || (request != null && at.request !== request)) return;
+    clearTimeout(testTimer);
+    if (deferReply(() => window.editor.onTestDone(result, at.request))) return;
+    const [placed, failed, error, fails] = result;
+    testRequest = null;
+    S.testing = false;
+    S.testTi = S.tpls.indexOf(at.template);
+    const list = [];
+    if (!error && S.testTi >= 0 && Array.isArray(fails)) {
+      for (const f of fails) {
+        const target = f && at.zones[+f.zone];
+        if (!target?.zone.app || JSON.stringify(target.zone.app) !== target.app) continue;
+        const zone = at.template.zones.indexOf(target.zone);
+        if (zone >= 0) list.push({ zone, why: f.why });
+      }
+    }
+    S.testFails = list.length ? Object.fromEntries(list.map((f) => [+f.zone, f.why === 'launch' ? 'launch' : 'window'])) : null;
+    // 모두 성공했을 때만 앱이 있는 영역에 잠깐 "배치됨"을 띄운다.
+    S.testDone = !error && !failed && placed ? Date.now() : 0;
+    if (S.testDone) chipTimer = setTimeout(refreshTestChips, 2700);
+    renderForm();
+    refreshTestChips();
+    if (error) return toast(tr('testErr', error), true);
+    if (list.length) {
+      // 어느 영역이 왜 실패했는지 적는다: "1개 배치 — 영역 3: 창을 찾지 못했습니다".
+      const why = list.map((f) => tr(f.why === 'launch' ? 'failLaunch' : 'failWin', +f.zone + 1)).join(' · ');
+      const first = Math.min(...list.map((f) => +f.zone));
+      return toast((placed ? tr('testPlaced', placed) + ' — ' : '') + why, true, { action: { label: tr('fixIt'), run: () => fixZone(first) } });
+    }
+    toast(failed ? tr('testFail', placed, failed) : tr('testOk', placed), failed > 0);
+  },
+  onCloseRequest: cancel,
+  /** 편집기가 열려 있는 동안 트레이 메뉴에서 설정 파일이 바뀌었다(배치 저장, 켜질 때 앱 묶음 실행, 언어). */
+  onExternalChange(cfg) {
+    queuedExternal = cfg;
+    return drainExternal();
   },
 };
 

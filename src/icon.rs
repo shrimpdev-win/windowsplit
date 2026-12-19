@@ -4,97 +4,86 @@
 
 use crate::win::wide;
 use serde_json::{Map, Value};
-use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::{LazyLock, Mutex};
 use windows_sys::core::GUID;
 use windows_sys::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GdiFlush, GetObjectW,
-    SelectObject, BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
+    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GdiFlush, SelectObject,
+    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ,
 };
 use windows_sys::Win32::Storage::FileSystem::{SearchPathW, FILE_ATTRIBUTE_NORMAL};
-use windows_sys::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
-use windows_sys::Win32::System::Environment::ExpandEnvironmentStringsW;
+use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::UI::Shell::{
-    SHGetFileInfoW, SHGetImageList, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_SYSICONINDEX,
-    SHGFI_USEFILEATTRIBUTES, SHIL_EXTRALARGE,
+    Common::ITEMIDLIST, SHGetFileInfoW, SHGetImageList, SHParseDisplayName, SHFILEINFOW,
+    SHGFI_ICON, SHGFI_LARGEICON, SHGFI_PIDL, SHGFI_SYSICONINDEX, SHGFI_USEFILEATTRIBUTES,
+    SHIL_EXTRALARGE,
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DestroyIcon, DrawIconEx, GetIconInfo, DI_NORMAL, HICON, ICONINFO,
-};
+use windows_sys::Win32::UI::WindowsAndMessaging::{DestroyIcon, DrawIconEx, DI_NORMAL, HICON};
 
-/// 경로(소문자) → data URL. 못 얻은 경로도 None으로 기억해 다시 시도하지 않는다.
-static CACHE: LazyLock<Mutex<HashMap<String, Option<String>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-
-/// 여러 경로의 아이콘을 `{소문자 경로: data URL}`로 모은다. 아이콘이 없는 경로는 빠진다.
-/// 셸 함수가 COM을 쓰므로 이 스레드에서 COM을 켜고 끝나면 끈다(편집기는 별도 스레드에서 부른다).
+// The worker deduplicates paths for the editor's lifetime. Keep only one copy of each PNG.
 pub fn icons(paths: &[String]) -> Map<String, Value> {
-    let com = unsafe { CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32) } >= 0;
     let mut map = Map::new();
-    for p in paths {
-        if let Some(url) = data_url(p) {
-            map.insert(p.to_lowercase(), Value::String(url));
-        }
-    }
-    if com {
-        unsafe { CoUninitialize() };
+    let Some(_com) = crate::bundle::ComApartment::init() else {
+        return map;
+    };
+    let list = ImageList::new();
+    let Some(mut scratch) = Scratch::new() else {
+        return map;
+    };
+    for path in paths {
+        let Some(icon) = shell_icon(list.as_ref(), path) else {
+            continue;
+        };
+        let Some(rgba) = scratch.render(&icon) else {
+            continue;
+        };
+        let png = png(SIDE as u32, SIDE as u32, &rgba);
+        let url = format!("data:image/png;base64,{}", base64(&png));
+        map.insert(path.to_lowercase(), Value::String(url));
     }
     map
 }
 
-fn data_url(path: &str) -> Option<String> {
-    let key = path.to_lowercase();
-    if let Some(hit) = CACHE.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
-        return hit.clone();
+struct ShellIcon(HICON);
+
+impl Drop for ShellIcon {
+    fn drop(&mut self) {
+        unsafe { DestroyIcon(self.0) };
     }
-    let url = shell_icon(path).and_then(|icon| {
-        let image = render(icon);
-        unsafe { DestroyIcon(icon) };
-        let (w, h, rgba) = image?;
-        Some(format!(
-            "data:image/png;base64,{}",
-            base64(&png(w, h, &rgba))
-        ))
-    });
-    CACHE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(key, url.clone());
-    url
 }
 
-// ───────────────────────── 셸 아이콘 얻기 ─────────────────────────
+struct Pidl(*mut ITEMIDLIST);
 
-/// 경로에 맞는 아이콘. 있는 파일이면 그 파일의 아이콘, http(s) 주소면 기본 브라우저(.html 연결) 아이콘,
-/// 없는 파일이면 확장자에 연결된 프로그램 아이콘. 실행 파일 이름만 있으면(notepad.exe) PATH에서 찾는다.
-fn shell_icon(path: &str) -> Option<HICON> {
+impl Drop for Pidl {
+    fn drop(&mut self) {
+        unsafe { CoTaskMemFree(self.0.cast()) };
+    }
+}
+
+fn shell_icon(list: Option<&ImageList>, path: &str) -> Option<ShellIcon> {
     let p = path.trim().trim_matches('"').trim();
-    if p.is_empty() {
+    if p.is_empty() || p.contains('\0') {
         return None;
     }
-    let lower = p.to_ascii_lowercase();
+    let full = crate::bundle::expand_env_string(p);
+    let lower = full.to_ascii_lowercase();
     if lower.starts_with("http://") || lower.starts_with("https://") {
-        return shell(".html", true);
+        return shell(list, ".html", SHGFI_USEFILEATTRIBUTES);
     }
-    let full = expand(p);
+    if lower.starts_with("shell:") {
+        return shell(list, &full, SHGFI_PIDL);
+    }
     if std::path::Path::new(&full).exists() {
-        return shell(&full, false).or_else(|| by_extension(&full));
+        return shell(list, &full, 0).or_else(|| by_extension(list, &full));
     }
     if !full.contains(['\\', '/', ':']) {
         if let Some(found) = search(&full) {
-            return shell(&found, false);
+            return shell(list, &found, 0);
         }
     }
-    // shell:AppsFolder\… 같은 셸 경로는 셸이 직접 알아볼 수 있으면 쓴다.
-    if lower.starts_with("shell:") {
-        return shell(p, false);
-    }
-    by_extension(&full)
+    by_extension(list, &full)
 }
 
-/// 확장자의 연결 프로그램 아이콘. 확장자처럼 보이지 않으면(스토어 앱 ID 등) 빈 문서 아이콘 대신 None.
-fn by_extension(path: &str) -> Option<HICON> {
+fn by_extension(list: Option<&ImageList>, path: &str) -> Option<ShellIcon> {
     if path.contains("://") {
         return None;
     }
@@ -102,22 +91,7 @@ fn by_extension(path: &str) -> Option<HICON> {
     if ext.is_empty() || ext.len() > 8 || !ext.chars().all(|c| c.is_ascii_alphanumeric()) {
         return None;
     }
-    shell(&format!(".{ext}"), true)
-}
-
-/// %환경변수%를 푼다.
-fn expand(s: &str) -> String {
-    if !s.contains('%') {
-        return s.to_string();
-    }
-    let src = wide(s);
-    let mut buf = vec![0u16; 1024];
-    let n = unsafe { ExpandEnvironmentStringsW(src.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) }
-        as usize;
-    if n == 0 || n > buf.len() {
-        return s.to_string();
-    }
-    String::from_utf16_lossy(&buf[..n - 1])
+    shell(list, &format!(".{ext}"), SHGFI_USEFILEATTRIBUTES)
 }
 
 /// 실행 파일 이름을 시스템 폴더·PATH에서 찾는다(확장자가 없으면 .exe를 붙여 본다).
@@ -151,42 +125,80 @@ struct ImageListVtbl {
     get_icon: unsafe extern "system" fn(*mut c_void, i32, u32, *mut HICON) -> i32,
 }
 
-/// 셸 아이콘. 48px(시스템 "아주 큰 아이콘" 목록)을 먼저 쓰고, 안 되면 SHGFI_LARGEICON(32px)으로 받는다.
-/// `by_attributes`면 파일이 없어도 이름(확장자)만으로 찾는다.
-fn shell(path: &str, by_attributes: bool) -> Option<HICON> {
-    let p = wide(path);
-    let extra = if by_attributes {
-        SHGFI_USEFILEATTRIBUTES
-    } else {
-        0
-    };
-    let mut sfi: SHFILEINFOW = unsafe { std::mem::zeroed() };
-    let size = std::mem::size_of::<SHFILEINFOW>() as u32;
+struct ImageList(*mut c_void);
+
+impl ImageList {
+    fn new() -> Option<Self> {
+        let mut list = std::ptr::null_mut();
+        let hr = unsafe { SHGetImageList(SHIL_EXTRALARGE as i32, &IID_IMAGE_LIST, &mut list) };
+        if hr < 0 || list.is_null() {
+            None
+        } else {
+            Some(Self(list))
+        }
+    }
+
+    fn vtable(&self) -> &ImageListVtbl {
+        unsafe { &**(self.0 as *mut *const ImageListVtbl) }
+    }
+
+    fn icon(&self, index: i32) -> Option<ShellIcon> {
+        let mut handle = std::ptr::null_mut();
+        let hr = unsafe { (self.vtable().get_icon)(self.0, index, ILD_TRANSPARENT, &mut handle) };
+        if hr < 0 || handle.is_null() {
+            None
+        } else {
+            Some(ShellIcon(handle))
+        }
+    }
+}
+
+impl Drop for ImageList {
+    fn drop(&mut self) {
+        unsafe { (self.vtable().release)(self.0) };
+    }
+}
+
+fn shell(list: Option<&ImageList>, path: &str, extra: u32) -> Option<ShellIcon> {
+    let path = wide(path);
+    let mut pidl = Pidl(std::ptr::null_mut());
     unsafe {
-        if SHGetFileInfoW(
-            p.as_ptr(),
-            FILE_ATTRIBUTE_NORMAL,
-            &mut sfi,
-            size,
-            SHGFI_SYSICONINDEX | extra,
-        ) != 0
-        {
-            let mut list: *mut c_void = std::ptr::null_mut();
-            if SHGetImageList(SHIL_EXTRALARGE as i32, &IID_IMAGE_LIST, &mut list) >= 0
-                && !list.is_null()
+        // When SHGFI_PIDL is set the first argument is an absolute PIDL, not a string.
+        let item = if extra & SHGFI_PIDL != 0 {
+            if SHParseDisplayName(
+                path.as_ptr(),
+                std::ptr::null_mut(),
+                &mut pidl.0,
+                0,
+                std::ptr::null_mut(),
+            ) < 0
+                || pidl.0.is_null()
             {
-                let vtbl = &**(list as *mut *const ImageListVtbl);
-                let mut icon: HICON = std::ptr::null_mut();
-                let hr = (vtbl.get_icon)(list, sfi.iIcon, ILD_TRANSPARENT, &mut icon);
-                (vtbl.release)(list);
-                if hr >= 0 && !icon.is_null() {
+                return None;
+            }
+            pidl.0.cast::<u16>().cast_const()
+        } else {
+            path.as_ptr()
+        };
+        let size = std::mem::size_of::<SHFILEINFOW>() as u32;
+        if let Some(list) = list {
+            let mut sfi: SHFILEINFOW = std::mem::zeroed();
+            if SHGetFileInfoW(
+                item,
+                FILE_ATTRIBUTE_NORMAL,
+                &mut sfi,
+                size,
+                SHGFI_SYSICONINDEX | extra,
+            ) != 0
+            {
+                if let Some(icon) = list.icon(sfi.iIcon) {
                     return Some(icon);
                 }
             }
         }
         let mut sfi: SHFILEINFOW = std::mem::zeroed();
         if SHGetFileInfoW(
-            p.as_ptr(),
+            item,
             FILE_ATTRIBUTE_NORMAL,
             &mut sfi,
             size,
@@ -194,83 +206,103 @@ fn shell(path: &str, by_attributes: bool) -> Option<HICON> {
         ) != 0
             && !sfi.hIcon.is_null()
         {
-            return Some(sfi.hIcon);
+            return Some(ShellIcon(sfi.hIcon));
         }
     }
     None
 }
 
-// ───────────────────────── 아이콘 → RGBA ─────────────────────────
+const SIDE: i32 = 48;
+const IMAGE_BYTES: usize = (SIDE * SIDE * 4) as usize;
 
-/// 아이콘의 원래 크기(픽셀).
-fn icon_size(icon: HICON) -> Option<(i32, i32)> {
-    unsafe {
-        let mut ii: ICONINFO = std::mem::zeroed();
-        if GetIconInfo(icon, &mut ii) == 0 {
-            return None;
-        }
-        let mut bm: BITMAP = std::mem::zeroed();
-        let size = std::mem::size_of::<BITMAP>() as i32;
-        let got = if !ii.hbmColor.is_null() {
-            GetObjectW(ii.hbmColor, size, &mut bm as *mut BITMAP as *mut c_void) != 0
-        } else {
-            // 흑백 아이콘: 마스크 위아래 절반이 AND/XOR 마스크다.
-            GetObjectW(ii.hbmMask, size, &mut bm as *mut BITMAP as *mut c_void) != 0 && {
-                bm.bmHeight /= 2;
-                true
+// Two stacked backgrounds in a single top-down DIB, reused across the batch.
+struct Scratch {
+    dc: HDC,
+    bmp: HBITMAP,
+    old: HGDIOBJ,
+    bits: *mut u8,
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.old.is_null() {
+                SelectObject(self.dc, self.old);
             }
-        };
-        if !ii.hbmColor.is_null() {
-            DeleteObject(ii.hbmColor);
+            if !self.bmp.is_null() {
+                DeleteObject(self.bmp);
+            }
+            DeleteDC(self.dc);
         }
-        if !ii.hbmMask.is_null() {
-            DeleteObject(ii.hbmMask);
-        }
-        (got && bm.bmWidth > 0 && bm.bmHeight > 0)
-            .then_some((bm.bmWidth.min(256), bm.bmHeight.min(256)))
     }
 }
 
-/// 아이콘을 검은 바탕과 흰 바탕에 한 번씩 그려 투명도를 되살린다. 알파 채널이 있는 아이콘도,
-/// 마스크만 있는 옛 아이콘도 같은 방법으로 처리된다. 결과는 위→아래 RGBA.
-fn render(icon: HICON) -> Option<(u32, u32, Vec<u8>)> {
-    let (w, h) = icon_size(icon)?;
-    unsafe {
-        let dc = CreateCompatibleDC(std::ptr::null_mut());
-        if dc.is_null() {
-            return None;
+impl Scratch {
+    fn new() -> Option<Self> {
+        unsafe {
+            let dc = CreateCompatibleDC(std::ptr::null_mut());
+            if dc.is_null() {
+                return None;
+            }
+            let mut scratch = Self {
+                dc,
+                bmp: std::ptr::null_mut(),
+                old: std::ptr::null_mut(),
+                bits: std::ptr::null_mut(),
+            };
+            let mut bmi: BITMAPINFO = std::mem::zeroed();
+            bmi.bmiHeader = BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: SIDE,
+                biHeight: -2 * SIDE,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                ..std::mem::zeroed()
+            };
+            let mut bits = std::ptr::null_mut();
+            scratch.bmp =
+                CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
+            if scratch.bmp.is_null() || bits.is_null() {
+                return None;
+            }
+            scratch.bits = bits.cast();
+            scratch.old = SelectObject(dc, scratch.bmp);
+            if scratch.old.is_null() {
+                None
+            } else {
+                Some(scratch)
+            }
         }
-        let mut bmi: BITMAPINFO = std::mem::zeroed();
-        bmi.bmiHeader = BITMAPINFOHEADER {
-            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: w,
-            biHeight: -h, // 위→아래
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB,
-            ..std::mem::zeroed()
-        };
-        let mut bits: *mut c_void = std::ptr::null_mut();
-        let bmp = CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
-        if bmp.is_null() || bits.is_null() {
-            DeleteDC(dc);
-            return None;
-        }
-        let old = SelectObject(dc, bmp);
-        let len = (w * h * 4) as usize;
-        let draw_on = |bg: u8| {
-            let px = std::slice::from_raw_parts_mut(bits as *mut u8, len);
-            px.fill(bg);
-            let ok = DrawIconEx(dc, 0, 0, icon, w, h, 0, std::ptr::null_mut(), DI_NORMAL) != 0;
+    }
+
+    fn render(&mut self, icon: &ShellIcon) -> Option<Vec<u8>> {
+        unsafe {
+            let pixels = std::slice::from_raw_parts_mut(self.bits, 2 * IMAGE_BYTES);
+            pixels[..IMAGE_BYTES].fill(0);
+            pixels[IMAGE_BYTES..].fill(255);
+            let draw = |top| {
+                DrawIconEx(
+                    self.dc,
+                    0,
+                    top,
+                    icon.0,
+                    SIDE,
+                    SIDE,
+                    0,
+                    std::ptr::null_mut(),
+                    DI_NORMAL,
+                ) != 0
+            };
+            let ok = draw(0) && draw(SIDE);
             GdiFlush();
-            ok.then(|| std::slice::from_raw_parts(bits as *const u8, len).to_vec())
-        };
-        let black = draw_on(0x00);
-        let white = draw_on(0xFF);
-        SelectObject(dc, old);
-        DeleteObject(bmp);
-        DeleteDC(dc);
-        Some((w as u32, h as u32, unblend(&black?, &white?)))
+            if !ok {
+                return None;
+            }
+            let pixels = std::slice::from_raw_parts(self.bits, 2 * IMAGE_BYTES);
+            let (black, white) = pixels.split_at(IMAGE_BYTES);
+            Some(unblend(black, white))
+        }
     }
 }
 
@@ -348,26 +380,40 @@ fn zlib_stored(data: &[u8]) -> Vec<u8> {
     out
 }
 
+const CRC32_TABLE: [u32; 256] = {
+    let mut table = [0; 256];
+    let mut i = 0;
+    while i < table.len() {
+        let mut crc = i as u32;
+        let mut j = 0;
+        while j < 8 {
+            crc = (crc >> 1) ^ if crc & 1 != 0 { 0xEDB8_8320 } else { 0 };
+            j += 1;
+        }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+};
+
 fn crc32(data: &[u8]) -> u32 {
     let mut crc = !0u32;
     for &byte in data {
-        crc ^= byte as u32;
-        for _ in 0..8 {
-            crc = if crc & 1 != 0 {
-                (crc >> 1) ^ 0xEDB8_8320
-            } else {
-                crc >> 1
-            };
-        }
+        crc = (crc >> 8) ^ CRC32_TABLE[(crc as u8 ^ byte) as usize];
     }
     !crc
 }
 
 fn adler32(data: &[u8]) -> u32 {
     let (mut a, mut b) = (1u32, 0u32);
-    for &byte in data {
-        a = (a + byte as u32) % 65521;
-        b = (b + a) % 65521;
+    // At most 5552 bytes fit in the worst-case u32 sum before reduction.
+    for block in data.chunks(5552) {
+        for &byte in block {
+            a += byte as u32;
+            b += a;
+        }
+        a %= 65521;
+        b %= 65521;
     }
     (b << 16) | a
 }
@@ -414,6 +460,17 @@ mod tests {
         assert_eq!(crc32(b"IEND"), 0xAE42_6082);
         assert_eq!(adler32(b"Wikipedia"), 0x11E6_0398);
         assert_eq!(adler32(b""), 1);
+    }
+
+    #[test]
+    fn delayed_adler_reduction_matches_the_bytewise_sum() {
+        let data = vec![255u8; 5552 * 3 + 1];
+        let (mut a, mut b) = (1u32, 0u32);
+        for &byte in &data {
+            a = (a + byte as u32) % 65521;
+            b = (b + a) % 65521;
+        }
+        assert_eq!(adler32(&data), (b << 16) | a);
     }
 
     #[test]
@@ -507,10 +564,16 @@ mod tests {
     fn notepad_icon_becomes_a_png_data_url() {
         let map = icons(&[
             "notepad.exe".into(),
+            "shell:Desktop".into(),
             "https://example.com".into(),
             "C:\\없는\\문서.txt".into(),
         ]);
-        for key in ["notepad.exe", "https://example.com", "c:\\없는\\문서.txt"] {
+        for key in [
+            "notepad.exe",
+            "shell:desktop",
+            "https://example.com",
+            "c:\\없는\\문서.txt",
+        ] {
             let url = map
                 .get(key)
                 .and_then(Value::as_str)

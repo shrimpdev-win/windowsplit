@@ -1,0 +1,226 @@
+:root {
+  color-scheme: light;
+  --bg: #f6f7fa; --surface: #ebedf3; --line: #d6dae4; --ink: #191c24;
+  --muted: #5d6474; --hover: #e2e6ef; --focus: #0f62d0; --ok: #15733e;
+  --switch: #72798a; --knob: #fff; --glint: #2f6feb; --danger: #b8322b;
+  --button-hover: #2f3442; --shadow: #11182722;
+  font-family: "Segoe UI Variable Text", "Segoe UI", "Malgun Gothic", "Microsoft YaHei UI", "Yu Gothic UI", sans-serif;
+  font-size: 14px;
+  line-height: 1.45;
+  text-rendering: optimizeLegibility;
+  user-select: none;
+  cursor: default;
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #1b1c21; --surface: #262830; --line: #383b47; --ink: #eef1f7;
+  --muted: #9ba2b0; --hover: #313440; --focus: #5b9bff; --ok: #4cc27e;
+  --switch: #737a8c; --knob: #1b1c21; --glint: #6ea8ff; --danger: #ff9c94;
+  --button-hover: #ffffff; --shadow: #0006;
+}
+:lang(ja) {font-family: "Segoe UI", "Yu Gothic UI", "Meiryo UI", sans-serif}
+:lang(zh) {font-family: "Segoe UI", "Microsoft YaHei UI", sans-serif}
+:lang(ko) {word-break: keep-all}
+*, ::before, ::after {box-sizing: border-box}
+[hidden] {display: none !important}
+html, body, #wizard {width: 100%; height: 100%; margin: 0; overflow: hidden}
+body {color: var(--ink); background: var(--bg)}
+button {
+  display: inline-flex; align-items: center; justify-content: center;
+  gap: 8px; border: 0; padding: 0; margin: 0; border-radius: 8px;
+  color: inherit; background: transparent; font: inherit; font-weight: 600;
+  cursor: pointer; transition: background-color .16s, box-shadow .16s;
+}
+button:disabled {cursor: default}
+button:not(:disabled):hover {background: var(--hover)}
+:focus {outline: none}
+button:focus-visible, pre:focus-visible {outline: 2px solid var(--focus); outline-offset: 2px}
+button svg, footer svg {
+  flex: none; width: 19px; height: 19px; fill: none; stroke: currentColor;
+  stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round;
+}
+h1, p, pre, ol {margin: 0}
+h1 {font-size: 25px; font-weight: 700; line-height: 1.45; letter-spacing: -.65px}
+p {font-size: 13.5px; line-height: 21px; color: var(--muted); text-wrap: balance}
+#wizard {display: flex; flex-direction: column; padding: 14px 24px 11px}
+header {position: relative; display: flex; align-items: center; justify-content: space-between; height: 32px; flex: none; margin: 0 -9px 2px -7px}
+#languages {display: flex; align-items: center; padding: 3px; border-radius: 18px; background: var(--surface)}
+#languages button {height: 25px; width: 30px; border-radius: 13px; font-size: 12px; font-weight: 600; color: var(--muted)}
+#languages button:hover {background: var(--bg); color: var(--ink)}
+#languages button[aria-pressed="true"] {background: var(--ink); color: var(--bg); box-shadow: 0 1px 3px var(--shadow)}
+#languages button:focus-visible {outline-offset: 0}
+#steps {display: flex; gap: 5px; align-items: center; position: absolute; left: calc(50% - 1px); transform: translateX(-50%); pointer-events: none}
+#steps i {display: block; width: 6px; height: 6px; border-radius: 5px; background: var(--line); transition: width .2s}
+#steps .active {width: 17px; background: var(--ink)}
+#close {width: 32px; height: 32px; border-radius: 50%}
+#close:disabled {color: var(--line)}
+#close svg {width: 18px; height: 18px; stroke-width: 2}
+#content {flex: 1; min-height: 0; display: flex; flex-direction: column; text-align: center}
+#hero {position: relative; flex: 1 1 auto; min-height: 0; display: flex; align-items: center; justify-content: center}
+#hero svg {position: absolute; width: 100%; height: 100%; pointer-events: none}
+.finder {color: var(--ink); opacity: .42}
+.glint {color: var(--glint)}
+:root[data-theme="dark"] .chassis {fill: url(#bezelDark); stroke: #5a6378}
+.win, .zring, .guides, #badge {transform-origin: center; transform-box: fill-box}
+.guides {opacity: 0}
+#badge {display: none}
+#badge path {stroke: white; stroke-width: 3.6; stroke-linecap: round; stroke-linejoin: round}
+
+/* Live choreographed split-zone snapping animation on ready */
+[data-hero="ready"] .w1 {animation: snapW1 6.2s cubic-bezier(.22, 1, .36, 1) infinite}
+[data-hero="ready"] .w2 {animation: snapW2 6.2s cubic-bezier(.22, 1, .36, 1) infinite}
+[data-hero="ready"] .w3 {animation: snapW3 6.2s cubic-bezier(.22, 1, .36, 1) infinite}
+[data-hero="ready"] .z1 .zring {animation: ring1 6.2s ease-out infinite}
+[data-hero="ready"] .z2 .zring {animation: ring2 6.2s ease-out infinite}
+[data-hero="ready"] .z3 .zring {animation: ring3 6.2s ease-out infinite}
+[data-hero="ready"] .guides {animation: guideFlash 6.2s ease-in-out infinite}
+[data-hero="ready"] .glint {animation: glintSoft 3.1s ease-in-out infinite alternate}
+
+/* Active installing rhythm */
+[data-hero="busy"] .w1 {animation: busyWin 1.8s ease-in-out infinite}
+[data-hero="busy"] .w2 {animation: busyWin 1.8s ease-in-out .22s infinite}
+[data-hero="busy"] .w3 {animation: busyWin 1.8s ease-in-out .44s infinite}
+[data-hero="busy"] .z1 .zring {animation: busyRing 1.8s ease-in-out infinite}
+[data-hero="busy"] .z2 .zring {animation: busyRing 1.8s ease-in-out .22s infinite}
+[data-hero="busy"] .z3 .zring {animation: busyRing 1.8s ease-in-out .44s infinite}
+[data-hero="busy"] .guides {animation: busyGuides 1.8s ease-in-out infinite}
+[data-hero="busy"] .glint {animation: gleam 1.2s ease-in-out infinite alternate}
+
+/* Completed / error badge */
+[data-hero="done"] .guides {opacity: .6}
+[data-hero="done"] #badge, [data-hero="error"] #badge {display: block; animation: appear .28s ease-out}
+[data-hero="done"] #badge {color: #15733e}
+[data-hero="error"] #badge {color: #b8322b}
+[data-hero="done"] .bang, [data-hero="error"] .check {display: none}
+
+@keyframes snapW1 {
+  0%, 10% {transform: translate(-15px, -10px) scale(.93) rotate(-2.2deg); opacity: .9}
+  26%, 76% {transform: translate(0, 0) scale(1) rotate(0deg); opacity: 1}
+  90%, 100% {transform: translate(-15px, -10px) scale(.93) rotate(-2.2deg); opacity: .9}
+}
+@keyframes snapW2 {
+  0%, 18% {transform: translate(16px, -9px) scale(.92) rotate(2.6deg); opacity: .88}
+  34%, 76% {transform: translate(0, 0) scale(1) rotate(0deg); opacity: 1}
+  92%, 100% {transform: translate(16px, -9px) scale(.92) rotate(2.6deg); opacity: .88}
+}
+@keyframes snapW3 {
+  0%, 26% {transform: translate(14px, 11px) scale(.92) rotate(-2.4deg); opacity: .88}
+  42%, 76% {transform: translate(0, 0) scale(1) rotate(0deg); opacity: 1}
+  94%, 100% {transform: translate(14px, 11px) scale(.92) rotate(-2.4deg); opacity: .88}
+}
+@keyframes ring1 {
+  0%, 22% {opacity: 0}
+  28% {opacity: .95}
+  40%, 100% {opacity: 0}
+}
+@keyframes ring2 {
+  0%, 30% {opacity: 0}
+  36% {opacity: .95}
+  48%, 100% {opacity: 0}
+}
+@keyframes ring3 {
+  0%, 38% {opacity: 0}
+  44% {opacity: .95}
+  58%, 100% {opacity: 0}
+}
+@keyframes guideFlash {
+  0%, 24% {opacity: 0}
+  42%, 70% {opacity: .82}
+  84%, 100% {opacity: 0}
+}
+@keyframes glintSoft {
+  from {opacity: .42}
+  to {opacity: .95}
+}
+@keyframes busyWin {
+  0%, 100% {transform: translateY(0) scale(1); opacity: 1}
+  50% {transform: translateY(-2.5px) scale(.975); opacity: .86}
+}
+@keyframes busyRing {
+  0%, 100% {opacity: .12}
+  50% {opacity: .92}
+}
+@keyframes busyGuides {
+  0%, 100% {opacity: .22}
+  50% {opacity: .9}
+}
+@keyframes gleam {to {opacity: .24}}
+@keyframes appear {from {transform: scale(.7); opacity: 0}}
+
+#start {flex: none}
+#headline, #license h1 {display: flex; align-items: center; justify-content: center; gap: 9px}
+#brand {font-size: 28px; line-height: 36px; letter-spacing: -.85px}
+.pill {display: inline-block; border-radius: 12px; background: var(--surface); color: var(--muted); padding: 3px 9px; font: 600 11.5px/16px "Segoe UI", sans-serif; letter-spacing: 0; font-variant-numeric: tabular-nums}
+#version {margin-top: 3px}
+#subtitle {margin-top: 4px}
+#subtitle.protected {color: var(--ok); font-size: 13px; font-weight: 600}
+#subtitle.protected::before {content: ""; display: inline-block; width: 10px; height: 6px; border-left: 1.8px solid; border-bottom: 1.8px solid; transform: translateY(-3px) rotate(-45deg); margin-right: 7px}
+#choices {display: flex; flex-direction: column; background: var(--surface); border-radius: 15px; margin-top: 16px}
+#choices button {position: relative; height: 47px; gap: 12px; padding: 0 15px; border-radius: 15px 15px 0 0; font-size: 13.5px; font-weight: 500}
+#choices button + button {border-radius: 0 0 15px 15px}
+#choices button + button::before {content: ""; height: 1px; position: absolute; top: 0; left: 46px; right: 15px; background: var(--line)}
+#choices button:focus-visible {z-index: 1; border-radius: 12px; outline-offset: -2px}
+.windows {stroke: none; fill: currentColor; width: 17px; height: 17px; margin: 0 1px}
+#choices span {margin-right: auto; text-align: left}
+#choices i {display: block; flex: none; width: 35px; height: 20px; background: var(--switch); border-radius: 20px; padding: 3px; transition: background .2s}
+#choices i::after {display: block; content: ""; width: 14px; height: 14px; background: var(--knob); border-radius: 50%; transition: transform .2s}
+#choices button[aria-checked="true"] i {background: var(--ink)}
+#choices button[aria-checked="true"] i::after {transform: translateX(15px)}
+#actions {display: flex; flex-direction: column; gap: 6px; margin-top: 15px; flex: none}
+#primary, #back {background: var(--ink); color: var(--bg); height: 46px; border-radius: 14px; font-weight: 650; font-size: 15px; box-shadow: 0 3px 7px var(--shadow)}
+#primary:not(:disabled):hover, #back:hover {background: var(--button-hover)}
+#primary svg, #back svg {stroke-width: 2}
+#secondary {height: 36px; border-radius: 11px; color: var(--muted); font-size: 13px}
+#meta {height: 30px; display: flex; flex: none; align-items: center; justify-content: space-between; margin: 8px 0 0 2px; font-size: 11.5px; color: var(--muted); gap: 8px}
+#destination {display: flex; align-items: center; gap: 6px; min-width: 0; font-family: "Segoe UI", sans-serif}
+#destination span {user-select: text; cursor: text; overflow: hidden; text-overflow: ellipsis; white-space: nowrap}
+#meta svg {width: 15px; height: 15px}
+#licenseLink {font-size: 11.5px; gap: 2px; height: 28px; padding: 0 5px; color: var(--muted); flex: none}
+#licenseLink svg {width: 14px; height: 14px}
+#message {flex: none; display: flex; flex-direction: column; align-items: stretch; gap: 18px; margin: 10px 0 auto}
+#notice {display: flex; flex-direction: column; align-items: center; gap: 9px}
+#title {font-size: 22px; text-wrap: balance}
+#description {max-width: 325px; text-align: center}
+body:not([data-state="start"]) #hero {flex: 1 1 175px; max-height: 207px}
+body:not([data-state="start"]) #actions {margin: 22px 0 6px}
+body[data-state="downgrade"] #actions {margin-bottom: 15px}
+body[data-state="error"] #label {color: var(--danger)}
+#progress {margin: 0 4px 22px}
+#bar {background: var(--line); border-radius: 5px; height: 6px; overflow: hidden}
+#bar i {display: block; width: 33.333%; height: 100%; background: var(--ink); border-radius: inherit; transition: width .25s}
+#bar[aria-valuenow="2"] i {width: 66.666%}
+#bar[aria-valuenow="3"] i {width: 100%}
+#phases {display: flex; justify-content: space-between; gap: 10px; padding: 0; margin-top: 12px; list-style: none; color: var(--muted); font-size: 12px}
+#phases li {flex: 1; line-height: 17px; text-wrap: balance}
+#phases li[aria-current="step"] {color: var(--ink); font-weight: 700}
+#license {display: flex; flex: 1; flex-direction: column; min-height: 0; gap: 16px; padding: 16px 0 6px}
+#license h1 {justify-content: flex-start; font-size: 22px}
+#terms {flex: 1; padding: 14px; background: var(--surface); color: var(--ink); font: 12px/1.55 "Segoe UI", sans-serif; word-break: normal; white-space: normal; overflow: auto; overflow-wrap: anywhere; user-select: text; border-radius: 12px; scrollbar-width: thin; cursor: text}
+#terms span {display: block; margin-bottom: 12px}
+#terms span:last-of-type {margin-bottom: 0}
+#terms .section, #terms span:first-of-type {white-space: pre-line; text-align: center; font-weight: 650}
+@media (max-height: 468px) {
+  #wizard {padding-top: 10px; padding-bottom: 8px}
+  #headline h1 {font-size: 25px; line-height: 32px}
+  #subtitle {margin-top: 2px}
+  #choices {margin-top: 10px}
+  #choices button {height: 42px}
+  #actions {margin-top: 12px}
+  #primary, #back {height: 43px}
+  #meta {margin-top: 6px}
+  body:not([data-state="start"]) #hero {max-height: 176px}
+  body:not([data-state="start"]) #actions {margin-top: 14px}
+  #progress {margin-bottom: 10px}
+}
+@media (prefers-reduced-motion: reduce) {
+  *, ::before, ::after {animation: none !important; transition: none !important; scroll-behavior: auto !important}
+  .guides {opacity: .55}
+}
+@media (forced-colors: active) {
+  #primary, #back, #languages button[aria-pressed="true"] {border: 1px solid ButtonText}
+  #choices, #bar {border: 1px solid CanvasText}
+  #choices i {border: 1px solid CanvasText; forced-color-adjust: none; background: Canvas}
+  #choices i::after {background: CanvasText}
+  #choices button[aria-checked="true"] i {background: Highlight; border-color: Highlight}
+  #choices button[aria-checked="true"] i::after {background: HighlightText}
+}

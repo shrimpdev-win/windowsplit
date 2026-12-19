@@ -7,21 +7,23 @@ mod editor;
 mod icon;
 mod lang;
 mod overlay;
+mod tray_popup;
 mod win;
 
-use config::{Config, Template};
+use config::{Config, DragMode, Template, DRAG_ALT, DRAG_CTRL, DRAG_SHIFT};
 use lang::M;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use win::{hwnd, wide, H, R};
 use windows_sys::Win32::Foundation::{
-    GetLastError, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, WPARAM,
+    CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND,
+    HANDLE, HWND, LPARAM, LRESULT, WPARAM,
 };
 use windows_sys::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTOPRIMARY};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::CreateMutexW;
-use windows_sys::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
+use windows_sys::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows_sys::Win32::UI::HiDpi::{
     GetDpiForMonitor, GetSystemMetricsForDpi, SetProcessDpiAwarenessContext,
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, MDT_EFFECTIVE_DPI,
@@ -65,19 +67,6 @@ const HK_NEXT: i32 = 101;
 const HK_TEMPLATE: i32 = 200; // + 템플릿 번호: 전환
 const HK_TEMPLATE_LAUNCH: i32 = 10_000; // + 템플릿 번호: 전환 후 앱 묶음 실행
 
-const CMD_CAPTURE_MON: usize = 200; // + 모니터 번호: 지금 배치된 앱을 그 모니터의 템플릿에 저장
-const CMD_LAUNCH_MON: usize = 100; // + 모니터 번호: 그 모니터의 앱 묶음 실행
-                                   // CMD_TEMPLATE + 모니터 번호 × 1000 + 템플릿 번호: 그 모니터의 템플릿 전환
-const CMD_AUTOSTART: usize = 2;
-const CMD_LAUNCH_ON_START: usize = 3;
-const CMD_EXIT: usize = 4;
-const CMD_EDIT: usize = 5;
-const CMD_LANGUAGE: usize = 20; // 시스템 언어, 그 뒤로 lang::CODES 순서
-const CMD_DRAG: usize = 40; // + DRAG_KEYS 번호: 드래그 배치 키
-/// 트레이 메뉴에서 고르는 드래그 배치 키(설정의 drag_modifier 값), 메뉴 순서대로.
-const DRAG_KEYS: [&str; 4] = ["shift", "ctrl", "alt", "none"];
-const CMD_TEMPLATE: usize = 1000;
-
 const MOD_NOREPEAT: u32 = 0x4000;
 const EVENT_SYSTEM_MOVESIZESTART: u32 = 0x000A;
 const EVENT_SYSTEM_MOVESIZEEND: u32 = 0x000B;
@@ -88,11 +77,8 @@ struct State {
     active: HashMap<usize, usize>,
     main: H,
     overlay: H,
-    /// 지금 사용자가 끌고 있는 창.
-    drag: Option<H>,
-    /// 드래그 중 커서가 올라간 영역(놓으면 이 자리에 배치).
-    hot: Option<R>,
-    /// 드래그를 시작할 때 구한 모니터 목록. 드래그하는 동안 모니터 구성은 바뀌지 않으므로 틱마다 다시 구하지 않는다.
+    drag: Option<DragStart>,
+    overlay_visible: bool,
     drag_mons: Vec<win::Monitor>,
     /// 드래그 중 보여주는 영역(모니터·템플릿이 바뀔 때만 다시 계산한다).
     drag_view: Option<DragView>,
@@ -106,6 +92,12 @@ struct State {
     /// 설정 파일을 읽지 못해 기본값(또는 예전 설정)으로 도는 중. 지금 설정이 파일과 다를 수 있으므로
     /// 트레이에서 저장하기 전에 파일을 다시 읽어 본다(`change_config`). 제대로 읽으면 풀린다.
     unread: bool,
+}
+
+#[derive(Clone, Copy)]
+struct DragStart {
+    target: H,
+    origin: R,
 }
 
 /// 드래그 중 오버레이에 그리는 내용.
@@ -138,7 +130,7 @@ impl State {
             main,
             overlay,
             drag: None,
-            hot: None,
+            overlay_visible: false,
             drag_mons: Vec::new(),
             drag_view: None,
             hotkeys: vec![],
@@ -222,21 +214,25 @@ impl State {
 
     /// 켜질 때 실행할 앱 묶음 [(템플릿 번호, 모니터 번호)]와, 지정한 모니터가 아직 연결되지 않아 기다리는 템플릿 번호들.
     /// 모니터가 지정된 템플릿은 그 모니터에서만 실행한다 — 로그인 직후처럼 모니터가 덜 잡힌 때에 다른 모니터로 보내지 않는다.
-    /// `done`은 이미 실행한 템플릿 번호.
-    fn startup_jobs(&self, count: usize, done: &[usize]) -> (Vec<(usize, usize)>, Vec<usize>) {
+    // Names survive reordering while the monitor list settles.
+    fn startup_jobs(
+        &self,
+        count: usize,
+        done: &HashSet<String>,
+    ) -> (Vec<(usize, usize)>, Vec<usize>) {
         let ts = &self.cfg.templates;
         let has_apps = |t: &Template| t.zones.iter().any(|z| z.app.is_some());
         let mut jobs: Vec<(usize, usize)> = Vec::new();
         for m in 0..count {
             let i = self.template_on(m, count);
-            let fresh = !done.contains(&i) && !jobs.iter().any(|(j, _)| *j == i);
+            let fresh = !done.contains(&ts[i].name) && !jobs.iter().any(|(j, _)| *j == i);
             if fresh && has_apps(&ts[i]) && !elsewhere(&ts[i], m) {
                 jobs.push((i, m));
             }
         }
         let waiting = (0..ts.len())
             .filter(|i| {
-                !done.contains(i)
+                !done.contains(&ts[*i].name)
                     && has_apps(&ts[*i])
                     && ts[*i].monitor.is_some_and(|n| n as usize > count)
             })
@@ -257,8 +253,7 @@ struct Startup {
     /// `layout`이 그대로였던 연속 틱 수.
     stable: u32,
     ticks: u32,
-    /// 이미 실행한 템플릿 번호.
-    done: Vec<usize>,
+    done: HashSet<String>,
 }
 
 static STARTUP: Mutex<Option<Startup>> = Mutex::new(None);
@@ -373,6 +368,16 @@ fn guarded<T>(fallback: T, f: impl FnOnce() -> T) -> T {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or(fallback)
 }
 
+struct Instance(HANDLE);
+
+impl Drop for Instance {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+}
+
 fn main() {
     install_panic_log();
     lang::set("auto");
@@ -384,8 +389,9 @@ fn main() {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
         let mutex_name = wide("Local\\WinSplit.SingleInstance");
-        CreateMutexW(std::ptr::null(), 0, mutex_name.as_ptr());
-        if GetLastError() == ERROR_ALREADY_EXISTS {
+        let instance = Instance(CreateMutexW(std::ptr::null(), 0, mutex_name.as_ptr()));
+        let error = GetLastError();
+        if error == ERROR_ALREADY_EXISTS || (instance.0.is_null() && error == ERROR_ACCESS_DENIED) {
             // 보통 설정 창을 열려고 다시 누른 것이다. 떠 있는 프로그램에 편집기를 열게 하고 조용히 끝낸다.
             if !ask_running_to_open_editor() {
                 message_box(M::AlreadyRunning.text());
@@ -393,6 +399,10 @@ fn main() {
             return;
         }
 
+        if instance.0.is_null() {
+            log_error(&format!("CreateMutexW failed ({error})"));
+            return;
+        }
         let (cfg, load_error) = match config::load() {
             Ok(c) => (c, None),
             Err(e) => (Config::default(), Some(e)),
@@ -423,7 +433,19 @@ fn main() {
             inst,
             std::ptr::null(),
         ) as H;
+        if main == 0 {
+            log_error(&format!("CreateWindowExW failed ({})", GetLastError()));
+            return;
+        }
+        // Allow only the payload-free request to raise the editor across integrity levels.
+        ChangeWindowMessageFilterEx(
+            hwnd(main),
+            WM_OPEN_EDITOR,
+            MSGFLT_ALLOW,
+            std::ptr::null_mut(),
+        );
         let overlay = overlay::create(inst);
+        tray_popup::init(inst, tray_snapshot, handle_tray_action);
 
         let mut state = State::new(cfg, main, overlay);
         state.unread = load_error.is_some();
@@ -437,7 +459,7 @@ fn main() {
         }
 
         let failed = register_hotkeys();
-        SetWinEventHook(
+        let hook = SetWinEventHook(
             EVENT_SYSTEM_MOVESIZESTART,
             EVENT_SYSTEM_MOVESIZEEND,
             std::ptr::null_mut(),
@@ -458,7 +480,7 @@ fn main() {
                 layout: Vec::new(),
                 stable: 0,
                 ticks: 0,
-                done: Vec::new(),
+                done: HashSet::new(),
             });
             SetTimer(main as HWND, TIMER_START, START_TICK_MS, None);
         }
@@ -468,6 +490,22 @@ fn main() {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+        if !hook.is_null() {
+            UnhookWinEvent(hook);
+        }
+        tray_popup::destroy();
+        if IsWindow(hwnd(main)) != 0 {
+            DestroyWindow(hwnd(main));
+        }
+        if overlay != 0 {
+            overlay::hide(overlay);
+            DestroyWindow(hwnd(overlay));
+        }
+        let icon = std::mem::take(&mut *lock(&TRAY_ICON)).1;
+        if icon != 0 {
+            DestroyIcon(icon as HICON);
+        }
+        lock(&STATE).take();
     }
 }
 
@@ -512,9 +550,27 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
 }
 
 unsafe fn handle_message(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    // CreateWindowExW dispatches messages before STATE can be installed.
+    let drag = {
+        let guard = lock(&STATE);
+        let Some(s) = guard.as_ref() else {
+            drop(guard);
+            return DefWindowProcW(h, msg, wp, lp);
+        };
+        if msg == WM_TIMER && wp == TIMER_DRAG {
+            s.drag
+                .map(|d| (d, DragMode::parse(&s.cfg.drag_modifier), s.overlay_visible))
+        } else {
+            None
+        }
+    };
     match msg {
         WM_HOTKEY => on_hotkey(wp as i32),
-        WM_TIMER if wp == TIMER_DRAG => on_drag_tick(),
+        WM_TIMER if wp == TIMER_DRAG => {
+            if let Some((drag, key, visible)) = drag {
+                on_drag_tick(drag, key, visible);
+            }
+        }
         WM_TIMER if wp == TIMER_START => on_start_tick(),
         WM_TIMER if wp == TIMER_TRAY_RETRY => {
             static TRIES: AtomicU32 = AtomicU32::new(0);
@@ -543,10 +599,28 @@ unsafe fn handle_message(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         }
         // 모니터를 꽂거나 뽑으면 모니터별 템플릿이 달라지므로 트레이 설명을 맞춘다.
         WM_DISPLAYCHANGE => {
+            refresh_drag_monitors();
             tray(NIM_MODIFY, None);
+            tray_popup::refresh_if_open();
         }
         // 배율이 바뀌면 트레이 아이콘을 그 크기에 맞는 것으로 다시 불러온다.
         WM_DPICHANGED | WM_SETTINGCHANGE => {
+            if msg == WM_DPICHANGED || wp == SPI_SETWORKAREA as usize {
+                refresh_drag_monitors();
+            }
+            if msg == WM_SETTINGCHANGE && lp != 0 && wp == 0 {
+                // WM_SETTINGCHANGE supplies a NUL-terminated section name. Stop on the first mismatch.
+                let section = lp as *const u16;
+                if "ImmersiveColorSet"
+                    .encode_utf16()
+                    .chain([0])
+                    .enumerate()
+                    .all(|(i, ch)| *section.add(i) == ch)
+                {
+                    win::allow_dark_menus();
+                    tray_popup::refresh_if_open();
+                }
+            }
             if tray_icon_size() != lock(&TRAY_ICON).0 {
                 tray(NIM_MODIFY, None);
             }
@@ -556,22 +630,31 @@ unsafe fn handle_message(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         }
         WM_TIMER if wp == TIMER_FLASH => {
             KillTimer(h, TIMER_FLASH);
-            if with(|s| s.drag.is_none()) {
-                overlay::hide(with(|s| s.overlay));
+            if let Some(overlay) = with(|s| {
+                (s.drag.is_none() && std::mem::take(&mut s.overlay_visible)).then_some(s.overlay)
+            }) {
+                overlay::hide(overlay);
             }
         }
         WM_TRAY => {
-            // 오른쪽 클릭: 메뉴. 왼쪽 더블클릭: 편집기. 왼쪽 한 번 클릭: 더블클릭이 아닌 게 확인되면 메뉴.
+            // 오른쪽 클릭: 모던 팝오버. 왼쪽 더블클릭: 편집기. 왼쪽 한 번 클릭: 더블클릭이 아닌 게 확인되면 모던 팝오버.
             static AFTER_DOUBLE: AtomicBool = AtomicBool::new(false);
             match lp as u32 & 0xFFFF {
-                WM_RBUTTONUP => show_menu(),
+                WM_RBUTTONUP => {
+                    KillTimer(h, TIMER_TRAY_CLICK);
+                    let pos = win::cursor();
+                    *lock(&TRAY_CLICK_POS) = pos;
+                    show_menu(pos);
+                }
                 WM_LBUTTONDBLCLK => {
                     KillTimer(h, TIMER_TRAY_CLICK);
                     AFTER_DOUBLE.store(true, Ordering::SeqCst);
+                    tray_popup::hide();
                     open_editor();
                 }
                 // 더블클릭의 두 번째 "뗌"은 무시한다.
                 WM_LBUTTONUP if !AFTER_DOUBLE.swap(false, Ordering::SeqCst) => {
+                    *lock(&TRAY_CLICK_POS) = win::cursor();
                     let wait =
                         windows_sys::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime();
                     SetTimer(h, TIMER_TRAY_CLICK, wait, None);
@@ -581,7 +664,8 @@ unsafe fn handle_message(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         }
         WM_TIMER if wp == TIMER_TRAY_CLICK => {
             KillTimer(h, TIMER_TRAY_CLICK);
-            show_menu();
+            let pos = *lock(&TRAY_CLICK_POS);
+            show_menu(pos);
         }
         WM_BUNDLE_DONE if lp != 0 => {
             notify(&M::BundleResult.with(&[&wp.to_string(), &lp.to_string()]));
@@ -589,7 +673,10 @@ unsafe fn handle_message(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         WM_EDITOR_CLOSED => reload(true),
         // 편집기에서 저장: 템플릿과 단축키를 바로 반영한다(편집기는 열린 채로).
         WM_CONFIG_SAVED => match config::load() {
-            Ok(cfg) => adopt_config(cfg),
+            Ok(cfg) => {
+                adopt_config(cfg);
+                tray_popup::refresh_if_open();
+            }
             Err(e) => {
                 with(|s| s.unread = true);
                 notify(&M::KeepingOld.with(&[&e]));
@@ -599,15 +686,14 @@ unsafe fn handle_message(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         WM_HOTKEYS_PAUSE => {
             PAUSED.store(wp != 0, Ordering::SeqCst);
             if wp != 0 {
-                let (main, ids) = with(|s| (s.main, std::mem::take(&mut s.hotkeys)));
-                for id in ids {
-                    UnregisterHotKey(hwnd(main), id);
-                }
+                unregister_hotkeys(h);
             } else {
                 register_hotkeys();
             }
         }
         WM_DESTROY => {
+            tray_popup::destroy();
+            unregister_hotkeys(h);
             tray(NIM_DELETE, None);
             PostQuitMessage(0);
         }
@@ -622,9 +708,18 @@ unsafe fn handle_message(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
 // ───────────────────────── 트레이 ─────────────────────────
 
 fn copy_into(dst: &mut [u16], s: &str) {
-    let w: Vec<u16> = s.encode_utf16().take(dst.len() - 1).collect();
-    dst[..w.len()].copy_from_slice(&w);
-    dst[w.len()] = 0;
+    if dst.is_empty() {
+        return;
+    }
+    let mut n = 0;
+    for ch in s.encode_utf16().take(dst.len() - 1) {
+        dst[n] = ch;
+        n += 1;
+    }
+    if n > 0 && (0xD800..=0xDBFF).contains(&dst[n - 1]) {
+        n -= 1;
+    }
+    dst[n] = 0;
 }
 
 /// 알림 영역 아이콘 추가를 다시 해 보는 간격과 횟수(약 2분).
@@ -681,12 +776,19 @@ fn tray_icon() -> (HICON, Option<HICON>) {
 
 /// 트레이 아이콘을 추가/갱신/삭제한다. `info`가 있으면 풍선 알림을 띄운다. 알림 영역이 받아들였으면 true.
 fn tray(action: u32, info: Option<&str>) -> bool {
+    let mut nid: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
+    nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+    nid.hWnd = hwnd(with(|s| s.main));
+    nid.uID = 1;
+    if action == NIM_DELETE {
+        return unsafe { Shell_NotifyIconW(NIM_DELETE, &nid) != 0 };
+    }
     let count = monitors().len();
-    let (main, name) = with(|s| {
+    let name = with(|s| {
         let names: Vec<&str> = (0..count)
             .map(|m| s.cfg.templates[s.template_on(m, count)].name.as_str())
             .collect();
-        let tip = match names.as_slice() {
+        match names.as_slice() {
             [only] => only.to_string(),
             many => many
                 .iter()
@@ -694,17 +796,9 @@ fn tray(action: u32, info: Option<&str>) -> bool {
                 .map(|(i, n)| format!("{}: {n}", i + 1))
                 .collect::<Vec<_>>()
                 .join(" / "),
-        };
-        (s.main, tip)
+        }
     });
     unsafe {
-        let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
-        nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
-        nid.hWnd = hwnd(main);
-        nid.uID = 1;
-        if action == NIM_DELETE {
-            return Shell_NotifyIconW(NIM_DELETE, &nid) != 0;
-        }
         let (icon, old) = tray_icon();
         nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
         nid.uCallbackMessage = WM_TRAY;
@@ -732,14 +826,18 @@ fn notify(text: &str) {
     tray(NIM_MODIFY, Some(text));
 }
 
-fn show_menu() {
+static TRAY_CLICK_POS: Mutex<(i32, i32)> = Mutex::new((0, 0));
+
+fn show_menu(anchor: (i32, i32)) {
+    tray_popup::toggle(anchor);
+}
+
+fn tray_snapshot() -> tray_popup::Snapshot {
     let count = monitors().len();
-    // (메뉴 글자, 어느 모니터에서든 쓰이는 중인지)
-    // 모니터마다: (지금 쓰는 템플릿 번호, 그 모니터에서 고를 수 있는 템플릿 [(번호, 이름)]). 모니터당 활성 템플릿은 하나다.
-    let (main, per_monitor) = with(|s| {
-        let per_monitor: Vec<(usize, Vec<(usize, String)>)> = (0..count)
+    let (mon_items, launch_on_start, drag_mode, chosen_language, dark) = with(|s| {
+        let mon_items = (0..count)
             .map(|m| {
-                let list = s
+                let templates = s
                     .cfg
                     .templates
                     .iter()
@@ -747,159 +845,79 @@ fn show_menu() {
                     .filter(|(_, t)| applies(t, m, count))
                     .map(|(i, t)| (i, t.name.clone()))
                     .collect();
-                (s.template_on(m, count), list)
+                tray_popup::MonitorItem {
+                    active: s.template_on(m, count),
+                    templates,
+                }
             })
             .collect();
-        (s.main, per_monitor)
+        let dark = match s.cfg.theme.as_str() {
+            "dark" => true,
+            "light" => false,
+            _ => !win::apps_use_light_theme(),
+        };
+        (
+            mon_items,
+            s.cfg.launch_on_start,
+            DragMode::parse(&s.cfg.drag_modifier),
+            lang::CODES.iter().position(|c| *c == s.cfg.language),
+            dark,
+        )
     });
-    let autostart = autostart_enabled();
-    let launch_on_start = with(|s| s.cfg.launch_on_start);
-    let drag_choice = with(|s| drag_choice(&s.cfg.drag_modifier));
-    // 설정에서 고른 언어의 번호. 시스템 언어를 따르는 중이면 None.
-    let chosen_language = with(|s| lang::CODES.iter().position(|c| *c == s.cfg.language));
-    let cmd = unsafe {
-        let menu = CreatePopupMenu();
-        let add = |flags: u32, id: usize, text: &str| {
-            let w = wide(text);
-            AppendMenuW(menu, flags, id, w.as_ptr());
-        };
-        // 모니터가 하나면 템플릿을 바로 나열하고, 여러 개면 모니터마다 하위 메뉴를 둔다.
-        for (m, (active, list)) in per_monitor.iter().enumerate() {
-            let target = if count == 1 { menu } else { CreatePopupMenu() };
-            let add_to = |flags: u32, id: usize, text: &str| {
-                let w = wide(text);
-                AppendMenuW(target, flags, id, w.as_ptr());
-            };
-            for (i, name) in list {
-                add_to(
-                    if i == active { MF_CHECKED } else { 0 },
-                    CMD_TEMPLATE + m * 1000 + i,
-                    name,
-                );
-            }
-            add_to(MF_SEPARATOR, 0, "");
-            add_to(
-                0,
-                CMD_LAUNCH_MON + m,
-                if count == 1 {
-                    M::MenuLaunch.text()
-                } else {
-                    M::MenuLaunchMonitor.text()
-                },
-            );
-            // 편집기가 열려 있어도 쓸 수 있다. 편집기는 창으로 돌아올 때 바뀐 설정을 다시 불러온다.
-            add_to(0, CMD_CAPTURE_MON + m, M::MenuCapture.text());
-            if count > 1 {
-                let current = list
-                    .iter()
-                    .find(|(i, _)| i == active)
-                    .map(|(_, n)| n.as_str())
-                    .unwrap_or("");
-                add(
-                    MF_POPUP,
-                    target as usize,
-                    &M::MenuMonitor.with(&[&(m + 1).to_string(), current]),
-                );
-            }
-        }
-        add(MF_SEPARATOR, 0, "");
-        add(0, CMD_EDIT, M::MenuEdit.text());
-        add(MF_SEPARATOR, 0, "");
-        add(
-            if autostart { MF_CHECKED } else { 0 },
-            CMD_AUTOSTART,
-            M::MenuAutostart.text(),
-        );
-        add(
-            if launch_on_start { MF_CHECKED } else { 0 },
-            CMD_LAUNCH_ON_START,
-            M::MenuLaunchOnStart.text(),
-        );
-        // 드래그 배치 키: 창을 끌 때 영역을 보여주는 조건 키. 고르면 바로 저장하고 적용한다.
-        let drag_keys = CreatePopupMenu();
-        for (i, value) in DRAG_KEYS.iter().enumerate() {
-            let text = match *value {
-                "none" => M::MenuDragNone.text(),
-                "ctrl" => "Ctrl",
-                "alt" => "Alt",
-                _ => "Shift",
-            };
-            let w = wide(text);
-            AppendMenuW(
-                drag_keys,
-                if i == drag_choice { MF_CHECKED } else { 0 },
-                CMD_DRAG + i,
-                w.as_ptr(),
-            );
-        }
-        add(MF_POPUP, drag_keys as usize, M::MenuDragKey.text());
-        // 언어: 시스템 언어를 따르거나 하나로 고정한다.
-        let languages = CreatePopupMenu();
-        let add_language = |on: bool, id: usize, text: &str| {
-            let w = wide(text);
-            AppendMenuW(languages, if on { MF_CHECKED } else { 0 }, id, w.as_ptr());
-        };
-        add_language(
-            chosen_language.is_none(),
-            CMD_LANGUAGE,
-            M::MenuLanguageSystem.text(),
-        );
-        for (i, name) in lang::NAMES.iter().enumerate() {
-            add_language(chosen_language == Some(i), CMD_LANGUAGE + 1 + i, name);
-        }
-        add(MF_POPUP, languages as usize, M::MenuLanguage.text());
-        add(MF_SEPARATOR, 0, "");
-        add(0, CMD_EXIT, M::MenuExit.text());
+    tray_popup::Snapshot {
+        monitors: mon_items,
+        autostart: autostart_enabled(),
+        launch_on_start,
+        drag_mode,
+        chosen_language,
+        active_language: lang::current(),
+        dark,
+        version: env!("CARGO_PKG_VERSION"),
+    }
+}
 
-        let (x, y) = win::cursor();
-        SetForegroundWindow(hwnd(main));
-        let cmd = TrackPopupMenu(
-            menu,
-            TPM_RETURNCMD | TPM_RIGHTBUTTON,
-            x,
-            y,
-            0,
-            hwnd(main),
-            std::ptr::null(),
-        );
-        // 알림 영역 메뉴의 알려진 문제: 이 메시지가 없으면 메뉴 밖을 눌러도 메뉴가 가끔 닫히지 않는다.
-        PostMessageW(hwnd(main), WM_NULL, 0, 0);
-        DestroyMenu(menu);
-        cmd as usize
-    };
-    match cmd {
-        CMD_EDIT => open_editor(),
-        c if (CMD_CAPTURE_MON..CMD_CAPTURE_MON + 64).contains(&c) => {
-            capture_layout(c - CMD_CAPTURE_MON)
-        }
-        c if (CMD_LAUNCH_MON..CMD_LAUNCH_MON + 64).contains(&c) => {
-            let mon = c - CMD_LAUNCH_MON;
-            launch_on(with(|s| s.template_on(mon, count)), Some(mon));
-        }
-        CMD_AUTOSTART => {
-            if !set_autostart(!autostart) {
+fn handle_tray_action(action: tray_popup::Action) {
+    match action {
+        tray_popup::Action::ToggleMonitor(_) => {}
+        tray_popup::Action::EditTemplates => open_editor(),
+        tray_popup::Action::ToggleAutostart => {
+            if !set_autostart(!autostart_enabled()) {
                 notify(M::AutostartFailed.text());
             }
         }
-        CMD_LAUNCH_ON_START => report(change_config(|c| c.launch_on_start = !launch_on_start)),
-        c if (CMD_DRAG..CMD_DRAG + DRAG_KEYS.len()).contains(&c) => {
-            let value = DRAG_KEYS[c - CMD_DRAG];
-            report(change_config(|c| c.drag_modifier = value.to_string()));
+        tray_popup::Action::ToggleLaunchOnStart => {
+            report(change_config(|c| c.launch_on_start = !c.launch_on_start));
         }
-        c if (CMD_LANGUAGE..=CMD_LANGUAGE + lang::CODES.len()).contains(&c) => {
-            set_language(if c == CMD_LANGUAGE {
-                "auto"
-            } else {
-                lang::CODES[c - CMD_LANGUAGE - 1]
-            });
+        tray_popup::Action::SetDragMode(mode) => {
+            let value = mode.as_config();
+            report(change_config(|c| c.drag_modifier = value));
         }
-        CMD_EXIT => unsafe {
-            DestroyWindow(hwnd(main));
-        },
-        c if c >= CMD_TEMPLATE => {
-            activate_on((c - CMD_TEMPLATE) % 1000, Some((c - CMD_TEMPLATE) / 1000))
+        tray_popup::Action::SetLanguage(code) => set_language(code),
+        tray_popup::Action::Exit => {
+            let main = with(|s| s.main);
+            unsafe { DestroyWindow(hwnd(main)) };
         }
-        _ => {}
+        tray_popup::Action::Capture(m) => capture_layout(m),
+        tray_popup::Action::Launch(m) => {
+            let count = monitors().len();
+            if m < count {
+                launch_on(with(|s| s.template_on(m, count)), Some(m));
+            }
+        }
+        tray_popup::Action::Activate(m, name) => {
+            let count = monitors().len();
+            if m < count {
+                let index = with(|s| {
+                    s.cfg
+                        .templates
+                        .iter()
+                        .position(|t| t.name == name && applies(t, m, count))
+                });
+                if let Some(i) = index {
+                    activate_on(i, Some(m));
+                }
+            }
+        }
     }
 }
 
@@ -933,7 +951,10 @@ fn set_autostart(on: bool) -> bool {
     let (key, value) = (wide(RUN_KEY), wide(RUN_VALUE));
     unsafe {
         if !on {
-            return RegDeleteKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), value.as_ptr()) == 0;
+            return matches!(
+                RegDeleteKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), value.as_ptr()),
+                0 | ERROR_FILE_NOT_FOUND
+            );
         }
         let Ok(exe) = std::env::current_exe() else {
             return false;
@@ -1069,12 +1090,14 @@ fn save_change(synced: Result<(), String>, change: impl FnOnce(&mut Config)) -> 
         (before, s.cfg.clone())
     });
     if let Err(e) = synced {
+        cancel_disabled_startup();
         return Saved::OnlyNow(e);
     }
     match config::save(&cfg) {
         Ok(()) => {
             // 이제 파일과 지금 설정이 같다.
             with(|s| s.unread = false);
+            cancel_disabled_startup();
             Saved::Yes
         }
         Err(e) => {
@@ -1114,6 +1137,14 @@ fn apply_config(cfg: Config) {
         // 드래그 중이면 바뀐 템플릿으로 다시 그린다.
         s.drag_view = None;
     });
+    cancel_disabled_startup();
+}
+
+fn cancel_disabled_startup() {
+    if let Some(main) = with(|s| (!s.cfg.launch_on_start).then_some(s.main)) {
+        lock(&STARTUP).take();
+        unsafe { KillTimer(hwnd(main), TIMER_START) };
+    }
 }
 
 /// 설정을 다시 읽고 단축키를 다시 등록한다. `quiet`이면 문제가 있을 때만 알린다.
@@ -1149,11 +1180,14 @@ fn hotkey_error(failed: &[String]) -> String {
 
 /// 설정에 따라 전역 단축키를 다시 등록하고, 실패한 단축키 문자열을 돌려준다.
 fn register_hotkeys() -> Vec<String> {
+    let mut failed = Vec::new();
     let (main, old, wanted) = with(|s| {
         let hk = &s.cfg.hotkeys;
         let mut wanted: Vec<(i32, String)> = Vec::new();
         if hk.zone.contains("{n}") {
             wanted.extend((1..=9).map(|n| (n, hk.zone.replace("{n}", &n.to_string()))));
+        } else if !hk.zone.trim().is_empty() {
+            failed.push(hk.zone.clone());
         }
         wanted.push((HK_LAUNCH, hk.launch.clone()));
         wanted.push((HK_NEXT, hk.next.clone()));
@@ -1167,7 +1201,6 @@ fn register_hotkeys() -> Vec<String> {
         }
         (s.main, std::mem::take(&mut s.hotkeys), wanted)
     });
-    let mut failed = Vec::new();
     let mut registered = Vec::new();
     unsafe {
         for id in old {
@@ -1191,6 +1224,12 @@ fn register_hotkeys() -> Vec<String> {
     failed
 }
 
+fn unregister_hotkeys(h: HWND) {
+    for id in with(|s| std::mem::take(&mut s.hotkeys)) {
+        unsafe { UnregisterHotKey(h, id) };
+    }
+}
+
 fn on_hotkey(id: i32) {
     match id {
         1..=9 => place_foreground(id as usize - 1),
@@ -1205,7 +1244,7 @@ fn on_hotkey(id: i32) {
                     .find(|i| applies(&s.cfg.templates[*i], mon, count))
                     .unwrap_or(cur)
             });
-            activate(next);
+            activate_on(next, Some(mon));
         }
         _ if id >= HK_TEMPLATE_LAUNCH => {
             let index = (id - HK_TEMPLATE_LAUNCH) as usize;
@@ -1279,6 +1318,9 @@ fn activate_on(index: usize, on: Option<usize>) {
                 _ => win::target_monitor(&s.cfg.templates[index], here, mons.len()),
             };
             s.active.insert(mon, index);
+            if s.drag.is_none() {
+                s.overlay_visible = true;
+            }
             (
                 s.main,
                 s.overlay,
@@ -1326,35 +1368,27 @@ fn key_down(vk: i32) -> bool {
     unsafe { GetAsyncKeyState(vk) as u16 & 0x8000 != 0 }
 }
 
-/// 드래그 중 영역을 보여주는 조건 키(가상 키 코드). "none"이나 빈 값이면 항상 보여준다(None).
-/// 모르는 값은 Shift로 본다.
-fn drag_key(modifier: &str) -> Option<i32> {
-    match modifier.trim().to_ascii_lowercase().as_str() {
-        "none" | "" => None,
-        "ctrl" => Some(0x11),
-        "alt" => Some(0x12),
-        _ => Some(0x10),
+/// 설정된 드래그 조건 키가 지금 모두 눌려 있는지.
+fn drag_keys_down(mode: DragMode) -> bool {
+    match mode {
+        DragMode::Off => false,
+        DragMode::Always => true,
+        DragMode::Keys(mask) => {
+            (mask & DRAG_SHIFT == 0 || key_down(0x10))
+                && (mask & DRAG_CTRL == 0 || key_down(0x11))
+                && (mask & DRAG_ALT == 0 || key_down(0x12))
+        }
     }
 }
 
-/// 트레이 메뉴에서 체크할 드래그 배치 키(`DRAG_KEYS` 번호). 모르는 값은 `drag_key`처럼 Shift다.
-fn drag_choice(modifier: &str) -> usize {
-    let value = match drag_key(modifier) {
-        None => "none",
-        Some(0x11) => "ctrl",
-        Some(0x12) => "alt",
-        _ => "shift",
-    };
-    DRAG_KEYS.iter().position(|k| *k == value).unwrap_or(0)
-}
-
-/// 안내 문구에 쓰는 드래그 방법(예: "Shift+드래그").
-fn drag_hint(modifier: &str) -> String {
-    match drag_key(modifier) {
-        None => M::DragPlain.text().to_string(),
-        Some(0x11) => M::DragWith.with(&["Ctrl"]),
-        Some(0x12) => M::DragWith.with(&["Alt"]),
-        Some(_) => M::DragWith.with(&["Shift"]),
+/// 안내 문구에 쓰는 드래그 방법(예: "Shift+드래그", "Ctrl+Shift+드래그"). 사용 안 함이면 None.
+fn drag_hint(modifier: &str) -> Option<String> {
+    match DragMode::parse(modifier) {
+        DragMode::Off => None,
+        DragMode::Always => Some(M::DragPlain.text().to_string()),
+        DragMode::Keys(_) => DragMode::parse(modifier)
+            .keys_label()
+            .map(|label| M::DragWith.with(&[&label])),
     }
 }
 
@@ -1386,45 +1420,105 @@ unsafe fn handle_win_event(
     }
     let target = h as H;
     if event == EVENT_SYSTEM_MOVESIZESTART {
+        if with(|s| DragMode::parse(&s.cfg.drag_modifier)) == DragMode::Off {
+            return;
+        }
         if !win::is_snappable(target) || is_resizing(h) {
             return;
         }
-        // 드래그하는 동안 모니터 구성은 바뀌지 않으므로 목록은 지금 한 번만 구한다.
         let mons = monitors();
+        let origin = win::window_rect(target);
         let main = with(|s| {
-            s.drag = Some(target);
-            s.hot = None;
+            s.drag = Some(DragStart { target, origin });
             s.drag_mons = mons;
             s.drag_view = None;
             s.main
         });
-        SetTimer(hwnd(main), TIMER_DRAG, 30, None);
+        KillTimer(hwnd(main), TIMER_FLASH);
+        if SetTimer(hwnd(main), TIMER_DRAG, 30, None) == 0 {
+            end_drag(None);
+        }
     } else if event == EVENT_SYSTEM_MOVESIZEEND {
-        let Some(hot) = end_drag(Some(target)) else {
-            return;
-        };
-        if let Some(r) = hot {
-            if !key_down(0x1B) {
-                place_or_warn(target, &r); // Esc로 취소한 이동은 건드리지 않는다.
-            }
+        if let Some(r) = end_drag(Some(target)) {
+            place_or_warn(target, &r);
         }
     }
 }
 
-/// 드래그를 끝내고 오버레이를 숨긴다. `target`이 있으면 그 창을 끄는 중일 때만 끝낸다.
-/// 끝냈으면 놓을 자리(커서가 올라가 있던 영역)를 돌려준다.
-fn end_drag(target: Option<H>) -> Option<Option<R>> {
-    let (main, overlay, hot) = with(|s| {
-        (s.drag.is_some() && (target.is_none() || s.drag == target)).then(|| {
-            s.drag = None;
+fn refresh_drag_monitors() {
+    let mons = monitors();
+    with(|s| {
+        if s.drag.is_some() {
+            s.drag_mons = mons;
             s.drag_view = None;
-            s.drag_mons = Vec::new();
-            (s.main, s.overlay, s.hot.take())
-        })
+        }
+    });
+}
+
+fn drag_view_at(s: &mut State, handle: isize) -> Option<&mut DragView> {
+    let count = s.drag_mons.len();
+    if count == 0 {
+        return None;
+    }
+    let mon = win::monitor_index(&s.drag_mons, handle);
+    let tpl = s.template_on(mon, count);
+    if s.drag_view
+        .as_ref()
+        .is_none_or(|v| (v.mon, v.tpl) != (mon, tpl))
+    {
+        let (t, work) = (&s.cfg.templates[tpl], s.drag_mons[mon].work);
+        s.drag_view = Some(DragView {
+            mon,
+            tpl,
+            work,
+            rects: win::zone_rects(&work, &t.zones, s.cfg.gap),
+            hit: win::zone_rects(&work, &t.zones, 0),
+            labels: labels(t),
+            shown: None,
+        });
+    }
+    s.drag_view.as_mut()
+}
+
+// A missing end event cancels. A real drop uses the current cursor and key, even before the first tick.
+fn end_drag(target: Option<H>) -> Option<R> {
+    let (start, mode) = with(|s| {
+        let start = s.drag?;
+        if target.is_some_and(|h| h != start.target) {
+            return None;
+        }
+        Some((start, DragMode::parse(&s.cfg.drag_modifier)))
     })?;
+    let drop_at = (target.is_some()
+        && !key_down(0x1B)
+        && drag_keys_down(mode)
+        && unsafe {
+            IsWindowVisible(hwnd(start.target)) != 0 && IsIconic(hwnd(start.target)) == 0
+        }
+        && win::window_rect(start.target) != start.origin)
+        .then(|| {
+            let (x, y) = win::cursor();
+            (x, y, win::monitor_handle_at(x, y))
+        });
+    let (main, overlay, hot) = with(|s| {
+        let hot = drop_at.and_then(|(x, y, handle)| {
+            let view = drag_view_at(s, handle)?;
+            win::hit_index(&view.hit, x, y).map(|i| view.rects[i])
+        });
+        s.drag = None;
+        s.drag_view = None;
+        s.drag_mons.clear();
+        (
+            s.main,
+            std::mem::take(&mut s.overlay_visible).then_some(s.overlay),
+            hot,
+        )
+    });
     unsafe { KillTimer(hwnd(main), TIMER_DRAG) };
-    overlay::hide(overlay);
-    Some(hot)
+    if let Some(overlay) = overlay {
+        overlay::hide(overlay);
+    }
+    hot
 }
 
 /// 이동이 아니라 테두리를 잡고 크기를 바꾸는 중인지.
@@ -1438,63 +1532,57 @@ unsafe fn is_resizing(h: HWND) -> bool {
 
 /// 30ms마다: 커서가 올라간 모니터의 템플릿을 보여준다. 모니터를 넘나들면 템플릿도 따라 바뀐다.
 /// 영역 계산은 모니터·템플릿이 바뀔 때만 하고, 그려진 내용이 그대로면 오버레이에 다시 보내지 않는다.
-fn on_drag_tick() {
-    let Some((drag, overlay, key)) = with(|s| {
-        s.drag
-            .map(|d| (d, s.overlay, drag_key(&s.cfg.drag_modifier)))
-    }) else {
-        return;
+fn on_drag_tick(drag: DragStart, mode: DragMode, visible: bool) {
+    let h = hwnd(drag.target);
+    let cancelled = unsafe {
+        let mut gui: GUITHREADINFO = std::mem::zeroed();
+        gui.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
+        let tid = GetWindowThreadProcessId(h, std::ptr::null_mut());
+        tid == 0
+            || IsWindowVisible(h) == 0
+            || IsIconic(h) != 0
+            || (GetGUIThreadInfo(tid, &mut gui) != 0 && gui.flags & GUI_INMOVESIZE == 0)
     };
-    // 끄는 도중 창이 닫히면 끝 알림이 오지 않는다. 오버레이가 남지 않게 여기서 끝낸다.
-    if unsafe { IsWindow(hwnd(drag)) } == 0 {
+    if cancelled || key_down(0x1B) || mode == DragMode::Off {
         end_drag(None);
         return;
     }
-    if key.is_some_and(|vk| !key_down(vk)) {
-        with(|s| {
-            s.hot = None;
-            if let Some(v) = &mut s.drag_view {
-                v.shown = None;
-            }
-        });
-        overlay::hide(overlay);
+    if !drag_keys_down(mode) {
+        if visible {
+            let overlay = with(|s| {
+                s.overlay_visible = false;
+                if let Some(v) = &mut s.drag_view {
+                    v.shown = None;
+                }
+                s.overlay
+            });
+            overlay::hide(overlay);
+        }
         return;
     }
     let (x, y) = win::cursor();
     let handle = win::monitor_handle_at(x, y);
     let update = with(|s| {
-        let count = s.drag_mons.len();
-        let mon = win::monitor_index(&s.drag_mons, handle);
-        let tpl = s.template_on(mon, count);
-        if count == 0 {
-            return None;
-        }
-        if s.drag_view
-            .as_ref()
-            .is_none_or(|v| (v.mon, v.tpl) != (mon, tpl))
-        {
-            let (t, work) = (&s.cfg.templates[tpl], s.drag_mons[mon].work);
-            s.drag_view = Some(DragView {
-                mon,
-                tpl,
-                work,
-                rects: win::zone_rects(&work, &t.zones, s.cfg.gap),
-                hit: win::zone_rects(&work, &t.zones, 0),
-                labels: labels(t),
-                shown: None,
-            });
-        }
-        let v = s.drag_view.as_mut()?;
+        let overlay = s.overlay;
+        let v = drag_view_at(s, handle)?;
         let hot = win::hit_index(&v.hit, x, y);
-        s.hot = hot.map(|i| v.rects[i]);
         if v.shown == Some(hot) {
             return None;
         }
         v.shown = Some(hot);
-        Some((v.work, v.rects.clone(), v.labels.clone(), hot))
+        let update = (overlay, v.work, v.rects.clone(), v.labels.clone(), hot);
+        s.overlay_visible = true;
+        Some(update)
     });
-    if let Some((work, rects, labels, hot)) = update {
+    if let Some((overlay, work, rects, labels, hot)) = update {
         overlay::show(overlay, &work, &rects, labels, hot);
+        // Retry a failed upload on the next tick even when the pointer has not moved.
+        if unsafe { IsWindowVisible(hwnd(overlay)) } == 0 {
+            with(|s| {
+                s.overlay_visible = false;
+                s.drag_view = None;
+            });
+        }
     }
 }
 
@@ -1520,23 +1608,26 @@ fn capture_layout(mon: usize) {
     let rects = win::zone_rects(&monitor.work, &tpl.zones, gap);
     let mut used: Vec<H> = Vec::new();
     let mut found: Vec<(usize, String, Option<String>)> = Vec::new(); // (영역 번호, 실행 파일 경로, 그룹 이름)
+    let windows = win::app_windows();
+    let me = std::env::current_exe()
+        .ok()
+        .map(|p| p.to_string_lossy().to_lowercase());
     for (i, rect) in rects.iter().enumerate() {
-        let Some(h) = win::window_in_zone(rect, &used) else {
-            continue;
-        };
-        used.push(h);
-        // 스토어 앱의 껍데기 프로세스는 실행해도 그 앱이 뜨지 않으므로 등록하지 않는다.
-        match win::exe_path(h) {
-            Some(path) if !path.to_lowercase().ends_with("applicationframehost.exe") => {
+        while let Some(h) = win::window_in_snapshot(&windows, rect, &used) {
+            used.push(h);
+            if let Some(path) = win::capture_path(h, me.as_deref()) {
                 found.push((i, path, win::is_icon_dock(h).then(|| win::title(h))));
+                break;
             }
-            _ => {}
         }
     }
     if found.is_empty() {
-        // 안내는 설정된 드래그 방법대로(Shift가 아닐 수 있다).
-        let how = drag_hint(&with(|s| s.cfg.drag_modifier.clone()));
-        notify(&M::CaptureNone.with(&[&tpl.name, &how]));
+        // 안내는 설정된 드래그 방법대로(Shift가 아닐 수 있고, 꺼져 있을 수도 있다).
+        let modifier = with(|s| s.cfg.drag_modifier.clone());
+        match drag_hint(&modifier) {
+            Some(how) => notify(&M::CaptureNone.with(&[&tpl.name, &how])),
+            None => notify(&M::CaptureNoneNoDrag.with(&[&tpl.name])),
+        }
         return;
     }
     // 위에서 이미 다시 읽어 보았으므로 그 결과로 저장한다(사이에 설정이 바뀌어 템플릿 번호가 어긋나지 않게).
@@ -1603,8 +1694,12 @@ fn on_start_tick() {
         if st.stable < START_STABLE_TICKS && !timed_out {
             return;
         }
-        let (jobs, waiting) = with(|s| s.startup_jobs(mons.len(), &st.done));
-        st.done.extend(jobs.iter().map(|(i, _)| *i));
+        let (jobs, waiting) = with(|s| {
+            let (jobs, waiting) = s.startup_jobs(mons.len(), &st.done);
+            st.done
+                .extend(jobs.iter().map(|(i, _)| s.cfg.templates[*i].name.clone()));
+            (jobs, waiting)
+        });
         let finished = waiting.is_empty() || timed_out;
         if finished {
             *guard = None;
@@ -1843,36 +1938,45 @@ mod tests {
     #[test]
     fn drag_modifier_decides_the_key_and_the_hint() {
         lang::set("en");
-        assert_eq!(drag_key("none"), None);
-        assert_eq!(drag_key(""), None);
-        assert_eq!(drag_key("Ctrl"), Some(0x11));
-        assert_eq!(drag_key("alt"), Some(0x12));
-        assert_eq!(drag_key("shift"), Some(0x10));
-        assert_eq!(drag_key("weird"), Some(0x10));
-        assert_eq!(drag_hint("ctrl"), "Ctrl+drag");
-        assert_eq!(drag_hint("none"), "dragging");
+        assert_eq!(DragMode::parse("off"), DragMode::Off);
+        assert_eq!(DragMode::parse("none"), DragMode::Always);
+        assert_eq!(DragMode::parse(""), DragMode::Always);
+        assert_eq!(DragMode::parse("Ctrl"), DragMode::Keys(DRAG_CTRL));
+        assert_eq!(DragMode::parse("alt"), DragMode::Keys(DRAG_ALT));
+        assert_eq!(DragMode::parse("shift"), DragMode::Keys(DRAG_SHIFT));
+        assert_eq!(
+            DragMode::parse("ctrl+shift"),
+            DragMode::Keys(DRAG_CTRL | DRAG_SHIFT)
+        );
+        assert_eq!(DragMode::parse("weird"), DragMode::Keys(DRAG_SHIFT));
+        assert_eq!(drag_hint("off"), None);
+        assert_eq!(drag_hint("ctrl").as_deref(), Some("Ctrl+drag"));
+        assert_eq!(drag_hint("ctrl+shift").as_deref(), Some("Ctrl+Shift+drag"));
+        assert_eq!(drag_hint("none").as_deref(), Some("dragging"));
         assert!(M::CaptureNone
-            .with(&["T", &drag_hint("alt")])
+            .with(&["T", drag_hint("alt").as_deref().unwrap()])
             .contains("with Alt+drag or a hotkey"));
+        assert!(M::CaptureNoneNoDrag.with(&["T"]).contains("with a hotkey"));
     }
 
     #[test]
     fn the_tray_menu_checks_the_drag_key_that_is_in_effect() {
-        let checked = |m: &str| DRAG_KEYS[drag_choice(m)];
-        assert_eq!(checked("shift"), "shift");
-        assert_eq!(checked(" CTRL "), "ctrl");
-        assert_eq!(checked("alt"), "alt");
-        assert_eq!(checked("none"), "none");
-        assert_eq!(checked(""), "none");
-        // 손으로 잘못 쓴 값은 실제 동작(Shift)대로 Shift에 체크한다.
-        assert_eq!(checked("weird"), "shift");
-        // 메뉴에서 고르는 값은 그대로 같은 동작이 된다.
-        for value in DRAG_KEYS {
-            assert_eq!(checked(value), value);
+        for value in [
+            "off",
+            "none",
+            "shift",
+            "ctrl",
+            "alt",
+            "ctrl+shift",
+            "ctrl+alt",
+            "alt+shift",
+            "ctrl+alt+shift",
+        ] {
+            assert_eq!(DragMode::parse(value).as_config(), value);
         }
-        // 메뉴 명령 번호가 다른 메뉴와 겹치지 않는다.
-        assert!(CMD_LANGUAGE + lang::CODES.len() < CMD_DRAG);
-        assert!(CMD_DRAG + DRAG_KEYS.len() <= CMD_LAUNCH_MON);
+        assert_eq!(DragMode::parse(" CTRL + SHIFT ").as_config(), "ctrl+shift");
+        assert_eq!(DragMode::parse("").as_config(), "none");
+        assert_eq!(DragMode::parse("weird").as_config(), "shift");
         // 메뉴 이름은 README·설치 프로그램과 같은 문구다.
         assert_eq!(
             M::MenuDragKey.every(),
@@ -1884,13 +1988,12 @@ mod tests {
             ]
         );
         assert_eq!(
-            M::MenuDragNone.every(),
-            [
-                "키 없이 (항상 표시)",
-                "No key (always show)",
-                "无需按键（始终显示）",
-                "キーなし（常に表示）"
-            ]
+            M::MenuDragAlwaysShort.every(),
+            ["항상", "Always", "始终", "常に"]
+        );
+        assert_eq!(
+            M::MenuDragOff.every(),
+            ["사용 안 함", "Off", "关闭", "オフ"]
         );
     }
 
@@ -2139,17 +2242,44 @@ mod tests {
     }
 
     #[test]
+    fn startup_only_runs_unscheduled_names_after_reorder() {
+        let mut s = startup_state();
+        s.cfg.templates.swap(0, 1);
+        assert_eq!(
+            s.startup_jobs(3, &HashSet::from(["m1".into()])),
+            (vec![(2, 1), (1, 2)], vec![])
+        );
+    }
+
+    #[test]
+    fn tray_text_never_splits_a_surrogate_pair() {
+        copy_into(&mut [], "empty");
+        let mut a = [1u16; 3];
+        copy_into(&mut a, "A😀B");
+        assert_eq!(&a[..2], &[65, 0]);
+        copy_into(&mut a, "😀B");
+        assert_eq!(String::from_utf16(&a[..2]).unwrap(), "😀");
+        assert_eq!(a[2], 0);
+    }
+
+    #[test]
     fn startup_bundle_waits_for_its_monitor_instead_of_moving_to_another() {
         let s = startup_state();
         // 로그인 직후 모니터가 하나만 잡힌 상태: "모니터 3" 묶음은 모니터 1로 가지 않고 기다린다.
-        assert_eq!(s.startup_jobs(1, &[]), (vec![(1, 0)], vec![0]));
+        assert_eq!(s.startup_jobs(1, &HashSet::new()), (vec![(1, 0)], vec![0]));
         // 모니터 3이 나타나면 그때 그 자리에 실행한다. 이미 실행한 묶음은 다시 실행하지 않는다.
-        assert_eq!(s.startup_jobs(3, &[1]), (vec![(2, 1), (0, 2)], vec![]));
-        assert_eq!(s.startup_jobs(3, &[1, 2, 0]), (vec![], vec![]));
+        assert_eq!(
+            s.startup_jobs(3, &HashSet::from(["m1".into()])),
+            (vec![(2, 1), (0, 2)], vec![])
+        );
+        assert_eq!(
+            s.startup_jobs(3, &HashSet::from(["m1".into(), "any".into(), "m3".into()])),
+            (vec![], vec![])
+        );
         // 쓸 템플릿이 그것뿐이어도 켜질 때는 다른 모니터로 보내지 않는다.
         let mut only = startup_state();
         only.cfg.templates.truncate(1);
-        assert_eq!(only.startup_jobs(2, &[]), (vec![], vec![0]));
+        assert_eq!(only.startup_jobs(2, &HashSet::new()), (vec![], vec![0]));
     }
 
     #[test]

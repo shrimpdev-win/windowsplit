@@ -3,6 +3,8 @@
 /_internal
 /mockups
 /docs/*.pdf
+/installer/target
+/installer/payload
 .vscode/
 .idea/
 .env*

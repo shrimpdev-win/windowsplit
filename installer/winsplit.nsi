@@ -21,7 +21,10 @@ RequestExecutionLevel user
 !define RUNKEY "Software\Microsoft\Windows\CurrentVersion\Run"
 
 Name "${APPNAME}"
-OutFile "..\dist\WindowSplit-Setup-${VERSION}.exe"
+!ifndef OUTFILE
+  !define OUTFILE "..\dist\WindowSplit-Setup-${VERSION}.exe"
+!endif
+OutFile "${OUTFILE}"
 InstallDir "$LOCALAPPDATA\Programs\${APPID}"
 InstallDirRegKey HKCU "${UNINSTKEY}" "InstallLocation"
 

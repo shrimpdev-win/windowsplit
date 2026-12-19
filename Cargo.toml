@@ -1,6 +1,6 @@
 [package]
 name = "winsplit"
-version = "0.9.0"
+version = "0.9.1"
 edition = "2021"
 license = "GPL-3.0-only"
 authors = ["shrimpdev <shrimpdev001@gmail.com>"]
@@ -20,6 +20,7 @@ version = "0.59"
 features = [
     "Win32_Foundation",
     "Win32_Security",
+    "Win32_Storage_Compression",
     "Win32_Storage_FileSystem",
     "Win32_Globalization",
     "Win32_Graphics_Dwm",
@@ -34,14 +35,20 @@ features = [
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
     "Win32_UI_WindowsAndMessaging",
 ]
 
 [build-dependencies]
 winresource = "0.1"
 
+[target.'cfg(windows)'.build-dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Storage_Compression"] }
+
 [profile.release]
 opt-level = "s"
 lto = true
+strip = true
+panic = "unwind"
 # 크레이트를 한 단위로 최적화해 실행 파일을 더 작게 한다(동작은 같다).
 codegen-units = 1

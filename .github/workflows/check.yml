@@ -23,3 +23,5 @@ jobs:
         shell: pwsh
         run: |
           node -e "const fs=require('fs');new Function(fs.readFileSync('ui/i18n.js','utf8')+'\n'+fs.readFileSync('ui/editor.js','utf8'));console.log('editor script OK')"
+      - name: Test modern setup builder
+        run: cargo test --locked --manifest-path installer/Cargo.toml

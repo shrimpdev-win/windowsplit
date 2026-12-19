@@ -7,8 +7,6 @@ use windows_sys::Win32::Globalization::GetUserDefaultUILanguage;
 
 /// 문구 표의 열 순서와 같다.
 pub const CODES: [&str; 4] = ["ko", "en", "zh", "ja"];
-/// 언어 선택 메뉴에 보여줄 이름(각 언어 자신의 표기).
-pub const NAMES: [&str; 4] = ["한국어", "English", "中文", "日本語"];
 
 static CURRENT: AtomicU8 = AtomicU8::new(1);
 
@@ -47,10 +45,22 @@ pub fn current() -> usize {
 
 /// 문구의 `{0}`, `{1}` … 자리에 값을 넣는다.
 pub fn fill(text: &str, args: &[&str]) -> String {
-    let mut out = text.to_string();
-    for (i, a) in args.iter().enumerate() {
-        out = out.replace(&format!("{{{i}}}"), a);
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some((prefix, tail)) = rest.split_once('{') {
+        out.push_str(prefix);
+        let n = tail.bytes().take_while(u8::is_ascii_digit).count();
+        if tail.as_bytes().get(n) == Some(&b'}') && (n == 1 || !tail.starts_with('0')) {
+            if let Some(value) = tail[..n].parse::<usize>().ok().and_then(|i| args.get(i)) {
+                out.push_str(value);
+                rest = &tail[n + 1..];
+                continue;
+            }
+        }
+        out.push('{');
+        rest = tail;
     }
+    out.push_str(rest);
     out
 }
 
@@ -63,17 +73,18 @@ pub enum M {
     UsingDefaults,
     Running,
     BundleResult,
-    MenuLaunch,
-    MenuLaunchMonitor,
-    MenuCapture,
-    MenuMonitor,
-    MenuEdit,
     MenuAutostart,
     MenuLaunchOnStart,
-    MenuLanguage,
-    MenuLanguageSystem,
     MenuDragKey,
-    MenuDragNone,
+    MenuDragOff,
+    MenuDragAlwaysShort,
+    MenuDragComboHint,
+    MenuMonitorShort,
+    MenuLaunchShort,
+    MenuCaptureShort,
+    MenuLanguageShort,
+    MenuLanguageAutoShort,
+    MenuEditShort,
     MenuExit,
     AutostartFailed,
     EditorOpen,
@@ -81,6 +92,7 @@ pub enum M {
     KeepingOld,
     HotkeysFailed,
     CaptureNone,
+    CaptureNoneNoDrag,
     CaptureSaved,
     CaptureItem,
     MonitorMissing,
@@ -94,6 +106,10 @@ pub enum M {
     ConfigFormat,
     ConfigRead,
     ConfigWrite,
+    ConfigBackupFailed,
+    ConfigGap,
+    ConfigMonitor,
+    ConfigDuplicate,
     ConfigNoTemplates,
     ConfigNoZones,
     ConfigZoneRange,
@@ -143,21 +159,6 @@ impl M {
                 "应用组合：已排列 {0} 个，{1} 个未找到窗口。\n请在“编辑模板”中检查应用路径和窗口标题条件。",
                 "アプリセット: {0} 個を配置、{1} 個はウィンドウが見つかりませんでした。\n「テンプレートを編集」でアプリのパスとタイトル条件を確認してください。",
             ],
-            M::MenuLaunch => ["앱 묶음 실행", "Launch app bundle", "启动应用组合", "アプリセットを起動"],
-            M::MenuLaunchMonitor => [
-                "이 모니터의 앱 묶음 실행",
-                "Launch this monitor's app bundle",
-                "启动此显示器的应用组合",
-                "このモニターのアプリセットを起動",
-            ],
-            M::MenuCapture => [
-                "지금 배치된 앱을 이 템플릿에 저장",
-                "Save the current window layout to this template",
-                "将当前排列的应用保存到此模板",
-                "現在配置されているアプリをこのテンプレートに保存",
-            ],
-            M::MenuMonitor => ["모니터 {0}:  {1}", "Monitor {0}:  {1}", "显示器 {0}:  {1}", "モニター {0}:  {1}"],
-            M::MenuEdit => ["템플릿 편집...", "Edit templates...", "编辑模板...", "テンプレートを編集..."],
             M::MenuAutostart => [
                 "Windows 시작 시 자동 실행",
                 "Start with Windows",
@@ -170,11 +171,22 @@ impl M {
                 "启动时同时启动应用组合",
                 "起動時にアプリセットも起動",
             ],
-            M::MenuLanguage => ["언어 (Language)", "Language", "语言 (Language)", "言語 (Language)"],
-            M::MenuLanguageSystem => ["시스템 언어", "System language", "系统语言", "システムの言語"],
-            // 드래그 배치 키 메뉴. README와 설치 프로그램이 이 이름을 그대로 쓴다.
+            // 드래그 배치 키 팝오버. README와 설치 프로그램이 이 이름을 그대로 쓴다.
             M::MenuDragKey => ["드래그 배치 키", "Drag placement key", "拖动放置键", "ドラッグ配置キー"],
-            M::MenuDragNone => ["키 없이 (항상 표시)", "No key (always show)", "无需按键（始终显示）", "キーなし（常に表示）"],
+            M::MenuDragOff => ["사용 안 함", "Off", "关闭", "オフ"],
+            M::MenuDragAlwaysShort => ["항상", "Always", "始终", "常に"],
+            M::MenuDragComboHint => [
+                "Shift·Ctrl·Alt를 여러 개 묶어 조합할 수 있어요",
+                "Combine Shift, Ctrl, and Alt keys",
+                "可同时组合 Shift、Ctrl、Alt 按键",
+                "Shift・Ctrl・Alt は複数組み合わせ可",
+            ],
+            M::MenuMonitorShort => ["모니터 {0}", "Monitor {0}", "显示器 {0}", "モニター {0}"],
+            M::MenuLaunchShort => ["앱 묶음 실행", "Launch apps", "启动应用组合", "アプリ起動"],
+            M::MenuCaptureShort => ["현재 배치 저장", "Save layout", "保存当前布局", "現在を保存"],
+            M::MenuLanguageShort => ["언어", "Language", "语言", "言語"],
+            M::MenuLanguageAutoShort => ["자동", "Auto", "自动", "自動"],
+            M::MenuEditShort => ["템플릿 편집", "Edit templates", "编辑模板", "テンプレート編集"],
             M::MenuExit => ["종료", "Exit", "退出", "終了"],
             M::AutostartFailed => [
                 "자동 실행 설정을 바꾸지 못했습니다.",
@@ -206,6 +218,12 @@ impl M {
                 "No windows are placed in the zones of '{0}'.\nPlace windows into zones first with {1} or a hotkey.",
                 "在模板“{0}”的区域中未找到已排列的窗口。\n请先用 {1} 或快捷键把窗口放入区域。",
                 "テンプレート「{0}」のゾーンに配置されたウィンドウが見つかりません。\n先に {1} かショートカットでウィンドウをゾーンに置いてください。",
+            ],
+            M::CaptureNoneNoDrag => [
+                "'{0}' 템플릿의 영역에 배치된 창을 찾지 못했습니다.\n먼저 단축키로 창을 영역에 놓아 주세요.",
+                "No windows are placed in the zones of '{0}'.\nPlace windows into zones first with a hotkey.",
+                "在模板“{0}”的区域中未找到已排列的窗口。\n请先用快捷键把窗口放入区域。",
+                "テンプレート「{0}」のゾーンに配置されたウィンドウが見つかりません。\n先にショートカットでウィンドウをゾーンに置いてください。",
             ],
             M::CaptureSaved => [
                 "'{0}'에 저장했습니다: {1}",
@@ -264,6 +282,30 @@ impl M {
                 "Could not write the settings file: {0}",
                 "无法写入设置文件：{0}",
                 "設定ファイルを書き込めません: {0}",
+            ],
+            M::ConfigBackupFailed => [
+                "{0}\n원본을 백업하지 못해 설정을 저장하지 않았습니다.",
+                "{0}\nSettings were not saved because the original file could not be backed up.",
+                "{0}\n无法备份原文件，未保存设置。",
+                "{0}\n元のファイルをバックアップできなかったため、設定を保存しませんでした。",
+            ],
+            M::ConfigGap => [
+                "영역 간격은 0~{0}px로 지정하세요.",
+                "The gap must be between 0 and {0} px.",
+                "区域间距须为 0 到 {0} 像素。",
+                "ゾーンの間隔は 0 ～ {0} px で指定してください。",
+            ],
+            M::ConfigMonitor => [
+                "템플릿 '{0}'의 모니터 번호는 1 이상이어야 합니다.",
+                "Monitor numbers for template '{0}' start at 1.",
+                "模板“{0}”的显示器编号从 1 开始。",
+                "テンプレート「{0}」のモニター番号は 1 から始まります。",
+            ],
+            M::ConfigDuplicate => [
+                "템플릿 이름 '{0}'이 중복됩니다.",
+                "The template name '{0}' is already in use.",
+                "模板名称“{0}”已被使用。",
+                "テンプレート名「{0}」はすでに使われています。",
             ],
             M::ConfigNoTemplates => [
                 "템플릿이 하나도 없습니다.",
@@ -361,6 +403,15 @@ mod tests {
         for title in M::EditorTitle.every() {
             assert!(title.starts_with("WindowSplit - "), "{title}");
         }
+    }
+
+    #[test]
+    fn values_are_never_parsed_as_placeholders() {
+        assert_eq!(
+            fill("한글 {0} {1} {9} {n} {{1}} {", &["{1}", "yes"]),
+            "한글 {1} yes {9} {n} {yes} {"
+        );
+        assert_eq!(fill("{10} {00}", &["ok"; 11]), "ok {00}");
     }
 
     #[test]

@@ -2,14 +2,42 @@
 
 use crate::config::{App, Template};
 use crate::win::{self, wide, H, R};
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
+use windows_sys::Win32::System::Com::{
+    CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+};
 use windows_sys::Win32::System::Environment::ExpandEnvironmentStringsW;
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
-use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+use windows_sys::Win32::UI::WindowsAndMessaging::{IsWindow, SW_SHOWNORMAL};
+
+/// Balance both S_OK and S_FALSE on the worker that entered the apartment.
+pub struct ComApartment(std::marker::PhantomData<*mut ()>);
+
+impl ComApartment {
+    pub fn init() -> Option<Self> {
+        let hr = unsafe {
+            CoInitializeEx(
+                std::ptr::null(),
+                (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
+            )
+        };
+        (hr >= 0).then_some(Self(std::marker::PhantomData))
+    }
+}
+
+impl Drop for ComApartment {
+    fn drop(&mut self) {
+        unsafe { CoUninitialize() };
+    }
+}
 
 /// %환경변수%를 푼 문자열(끝에 0이 붙은 UTF-16). 실패하면 원래 문자열.
 pub fn expand_env(s: &str) -> Vec<u16> {
     let src = wide(s);
+    if !s.contains('%') {
+        return src;
+    }
     let mut buf = vec![0u16; 4096];
     let mut n =
         unsafe { ExpandEnvironmentStringsW(src.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) }
@@ -29,19 +57,27 @@ pub fn expand_env(s: &str) -> Vec<u16> {
 
 /// `expand_env`의 결과를 문자열로.
 pub fn expand_env_string(s: &str) -> String {
+    if !s.contains('%') {
+        return s.to_owned();
+    }
     let w = expand_env(s);
     String::from_utf16_lossy(&w[..w.iter().position(|&c| c == 0).unwrap_or(w.len())])
 }
 
 /// 셸로 파일·프로그램·URL을 연다. %환경변수%를 풀어 준다.
 pub fn shell_open(path: &str, args: &str) -> bool {
-    let (op, file, params) = (wide("open"), expand_env(path), expand_env(args));
+    let path = path.trim().trim_matches('"');
+    if path.is_empty() || path.contains('\0') || args.contains('\0') {
+        return false;
+    }
+    let file = expand_env(path);
+    let params = (!args.trim().is_empty()).then(|| expand_env(args));
     let r = unsafe {
         ShellExecuteW(
             std::ptr::null_mut(),
-            op.as_ptr(),
+            windows_sys::w!("open"),
             file.as_ptr(),
-            params.as_ptr(),
+            params.as_ref().map_or(std::ptr::null(), |w| w.as_ptr()),
             std::ptr::null(),
             SW_SHOWNORMAL,
         )
@@ -54,7 +90,10 @@ pub fn shell_open(path: &str, args: &str) -> bool {
 /// 그냥 빈 프로그램 창(예: 크롬 새 창)이 뜰 뿐이므로 실행하지 않는다.
 /// 인수(URL, 폴더 등)가 있거나 문서·URL·스토어 앱이면 그 대상을 여는 것이므로 실행한다.
 pub fn should_launch(app: &App) -> bool {
-    let is_exe = app.path.trim_matches('"').to_lowercase().ends_with(".exe");
+    let is_exe = expand_env_string(app.path.trim())
+        .trim_matches('"')
+        .to_lowercase()
+        .ends_with(".exe");
     // IconDock은 실행하면 저장된 그룹 전체를 복원하므로 그룹 이름이 있어도 실행할 수 있다.
     app.title.is_none()
         || !app.args.trim().is_empty()
@@ -94,90 +133,150 @@ pub fn run(tpl: &Template, gap: i32, work: &R) -> (usize, usize) {
     (r.placed, r.missed.len())
 }
 
-/// `run`과 같되, 어느 영역이 왜 배치되지 못했는지까지 돌려준다(편집기의 테스트 실행이 영역마다 표시한다).
-pub fn run_report(tpl: &Template, gap: i32, work: &R) -> Report {
-    let rects = win::zone_rects(work, &tpl.zones, gap);
+struct Job<'a> {
+    zone: usize,
+    app: &'a App,
+    rule: win::WindowRule,
+}
 
-    // 1) 이미 떠 있는 창부터 배치
-    let before = win::app_windows();
-    let mut claimed: Vec<(H, usize)> = Vec::new();
-    let mut pending: Vec<(usize, App)> = Vec::new();
-    for (i, zone) in tpl.zones.iter().enumerate() {
-        let Some(app) = &zone.app else { continue };
-        let existing = before
-            .iter()
-            .copied()
-            .find(|h| app.reuse && !claimed.iter().any(|(c, _)| c == h) && win::matches(*h, app));
-        match existing {
-            Some(h) => {
-                claimed.push((h, i));
-                let _ = win::place(h, &rects[i], true);
+fn jobs(tpl: &Template) -> Vec<Job<'_>> {
+    let mut jobs: Vec<_> = tpl
+        .zones
+        .iter()
+        .enumerate()
+        .filter_map(|(zone, z)| {
+            let app = z.app.as_ref()?;
+            Some(Job {
+                zone,
+                app,
+                rule: win::WindowRule::new(app),
+            })
+        })
+        .collect();
+    // Preserve zone order within each pass. Specific titles claim their windows first.
+    jobs.sort_by_key(|job| job.app.title.is_none());
+    jobs
+}
+
+fn pending_match(pending: &[Job<'_>], window: &win::WindowInfo, existing: bool) -> Option<usize> {
+    // Existing browser tabs may acquire a matching title after ShellExecute.
+    pending
+        .iter()
+        .position(|job| {
+            job.app.title.is_some() && (!existing || job.app.reuse) && job.rule.matches(window)
+        })
+        .or_else(|| {
+            if existing {
+                None
+            } else {
+                pending
+                    .iter()
+                    .position(|job| job.app.title.is_none() && job.rule.matches(window))
             }
-            None => pending.push((i, app.clone())),
-        }
-    }
+        })
+}
 
-    // 2) 없는 앱은 실행하고, 새로 생긴 창이 나타나는 대로 배치
-    let mut missed: Vec<(usize, Miss)> = Vec::new();
-    pending.retain(|(i, app)| {
-        let ok = should_launch(app) && shell_open(&app.path, &app.args);
+pub fn run_report(tpl: &Template, gap: i32, work: &R) -> Report {
+    let _com = ComApartment::init();
+    let rects = win::zone_rects(work, &tpl.zones, gap);
+    let before = win::app_windows();
+    let mut claimed = HashSet::new();
+    let mut info = HashMap::new();
+    let mut missed = Vec::new();
+    let mut pending = jobs(tpl);
+    let total = pending.len();
+
+    // 1. Reuse only unclaimed windows. A refused placement must not launch a duplicate.
+    pending.retain(|job| {
+        if !job.app.reuse {
+            return true;
+        }
+        let Some(h) = before.iter().copied().find(|h| {
+            !claimed.contains(h)
+                && job
+                    .rule
+                    .matches(info.entry(*h).or_insert_with(|| win::WindowInfo::read(*h)))
+        }) else {
+            return true;
+        };
+        claimed.insert(h);
+        if win::place(h, &rects[job.zone], true).is_err() {
+            missed.push((job.zone, Miss::Window));
+        }
+        false
+    });
+
+    // 2. One IconDock launch restores all groups for the same executable and profile.
+    let mut docks = HashMap::new();
+    pending.retain(|job| {
+        let app = job.app;
+        let launch = || should_launch(app) && shell_open(&app.path, &app.args);
+        let path = expand_env_string(app.path.trim().trim_matches('"'));
+        let ok = if win::is_icon_dock_path(&path) {
+            *docks
+                .entry((path.to_lowercase(), app.args.trim()))
+                .or_insert_with(launch)
+        } else {
+            launch()
+        };
         if !ok {
-            missed.push((*i, Miss::Launch));
+            missed.push((job.zone, Miss::Launch));
         }
         ok
     });
-    let launched = !pending.is_empty();
     let deadline = Instant::now() + Duration::from_secs(20);
+    let mut new_windows: Vec<(H, usize)> = Vec::new();
     while !pending.is_empty() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(250));
+        let mut batch = Vec::new();
         for h in win::app_windows() {
-            if claimed.iter().any(|(c, _)| *c == h) {
+            if pending.is_empty() {
+                break;
+            }
+            let existing = before.contains(&h);
+            if claimed.contains(&h)
+                || (existing && !pending.iter().any(|j| j.app.reuse && j.app.title.is_some()))
+            {
                 continue;
             }
-            // 원래 떠 있던 창은 제목을 적어 둔 지정만 받을 수 있다. 이미 켜져 있는 브라우저는
-            // URL을 새 창이 아니라 기존 창의 새 탭으로 열어서, 그 창의 제목이 뒤늦게 맞게 된다.
-            if before.contains(&h) {
-                let pos = pending
-                    .iter()
-                    .position(|(_, app)| app.reuse && app.title.is_some() && win::matches(h, app));
-                if let Some(pos) = pos {
-                    let (i, _) = pending.remove(pos);
-                    claimed.push((h, i));
-                    let _ = win::place(h, &rects[i], true);
+            let window = win::WindowInfo::read(h);
+            if let Some(pos) = pending_match(&pending, &window, existing) {
+                let i = pending.remove(pos).zone;
+                claimed.insert(h);
+                if existing {
+                    if win::place(h, &rects[i], true).is_err() {
+                        missed.push((i, Miss::Window));
+                    }
+                } else {
+                    batch.push((h, i));
                 }
-                continue;
             }
-            // 제목까지 맞는 지정을 먼저 찾고, 없으면 제목 조건이 없는 같은 프로그램의 지정에 차례로 배정한다.
-            // 제목을 적어 둔 지정은 제목이 맞는 창만 받는다. 새 창의 제목이 늦게 바뀌어도
-            // (예: 탐색기는 "홈"으로 열린다) 기다리는 동안 계속 다시 확인하므로 맞는 순간 배치된다.
-            let pos = pending
-                .iter()
-                .position(|(_, app)| win::matches(h, app))
-                .or_else(|| {
-                    pending
-                        .iter()
-                        .position(|(_, app)| app.title.is_none() && win::program_ok(h, app))
-                });
-            if let Some(pos) = pos {
-                let (i, _) = pending.remove(pos);
-                claimed.push((h, i));
-                // 새 창은 뜬 직후 스스로 위치를 복원하기도 하므로 잠깐 기다렸다 배치한다.
-                std::thread::sleep(Duration::from_millis(300));
-                let _ = win::place(h, &rects[i], true);
+        }
+        if !batch.is_empty() {
+            std::thread::sleep(Duration::from_millis(300));
+            for (h, i) in batch {
+                if win::place(h, &rects[i], true).is_ok() {
+                    new_windows.push((h, i));
+                } else {
+                    missed.push((i, Miss::Window));
+                }
             }
         }
     }
-    // 3) 막 실행된 앱은 초기화 도중 다시 움직이거나 최소화되기도 한다. 자리 잡은 뒤 한 번 더 맞춘다.
-    if launched {
+
+    // 3. Let new apps finish restoring their own positions. Never pull reused windows back.
+    if !new_windows.is_empty() {
         std::thread::sleep(Duration::from_millis(1500));
-        for (h, i) in &claimed {
-            let _ = win::place(*h, &rects[*i], true);
+        for (h, i) in new_windows {
+            if unsafe { IsWindow(win::hwnd(h)) } == 0 || win::place(h, &rects[i], true).is_err() {
+                missed.push((i, Miss::Window));
+            }
         }
     }
-    missed.extend(pending.iter().map(|(i, _)| (*i, Miss::Window)));
+    missed.extend(pending.iter().map(|j| (j.zone, Miss::Window)));
     missed.sort_by_key(|(i, _)| *i);
     Report {
-        placed: claimed.len(),
+        placed: total - missed.len(),
         missed,
     }
 }
@@ -185,6 +284,27 @@ pub fn run_report(tpl: &Template, gap: i32, work: &R) -> Report {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn specific_titles_win_both_matching_passes() {
+        let mut tpl = crate::config::Config::default().templates.remove(2);
+        let mut specific = tpl.zones[0].app.clone().unwrap();
+        specific.title = Some("Notes".into());
+        tpl.zones[1].app = Some(specific);
+        let mut pending = jobs(&tpl);
+        assert_eq!(pending[0].zone, 1);
+        let mut window = win::WindowInfo {
+            exe: Some("notepad.exe".into()),
+            title: "my notes".into(),
+            dock: false,
+        };
+        pending.swap(0, 1);
+        assert_eq!(pending_match(&pending, &window, false), Some(1));
+        assert_eq!(pending_match(&pending, &window, true), Some(1));
+        window.title = "new".into();
+        assert_eq!(pending_match(&pending, &window, false), Some(0));
+        assert_eq!(pending_match(&pending, &window, true), None);
+    }
 
     #[test]
     fn report_names_the_zone_that_could_not_be_launched() {

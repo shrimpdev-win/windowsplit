@@ -2,15 +2,21 @@
 
 use crate::config::{App, Template, Zone};
 use std::ffi::c_void;
+use std::sync::OnceLock;
+use windows_sys::w;
 use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HWND, LPARAM, POINT, RECT};
+use windows_sys::Win32::Foundation::{
+    SetLastError, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED, ERROR_TIMEOUT,
+};
 use windows_sys::Win32::Graphics::Dwm::DwmGetWindowAttribute;
 use windows_sys::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, HDC, HMONITOR,
-    MONITORINFO, MONITORINFOEXW, MONITOR_DEFAULTTONEAREST,
+    MONITORINFO, MONITORINFOEXW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
 };
 use windows_sys::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
 };
+use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 /// 스레드 간에 넘길 수 있도록 정수로 보관하는 창 핸들.
@@ -20,7 +26,7 @@ pub fn hwnd(h: H) -> HWND {
     h as HWND
 }
 
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
 pub struct R {
     pub l: i32,
     pub t: i32,
@@ -61,10 +67,19 @@ pub fn title(h: H) -> String {
     String::from_utf16_lossy(&buf[..n.max(0) as usize])
 }
 
-fn class(h: H) -> String {
+fn excluded_class(h: H) -> bool {
     let mut buf = [0u16; 256];
     let n = unsafe { GetClassNameW(hwnd(h), buf.as_mut_ptr(), buf.len() as i32) };
-    String::from_utf16_lossy(&buf[..n.max(0) as usize])
+    let name = &buf[..n.max(0) as usize];
+    [
+        "Progman",
+        "WorkerW",
+        "Shell_TrayWnd",
+        "Shell_SecondaryTrayWnd",
+        "Windows.UI.Core.CoreWindow",
+    ]
+    .iter()
+    .any(|class| class.len() == name.len() && class.encode_utf16().eq(name.iter().copied()))
 }
 
 /// 창을 소유한 프로세스의 실행 파일 이름(소문자, 확장자 포함).
@@ -103,16 +118,16 @@ fn cloaked(h: H) -> bool {
 
 /// IconDock 그룹이 명시적으로 게시하는 배치 지원 표식. 팝업/메뉴/대화 상자에는 없다.
 pub fn is_icon_dock(h: H) -> bool {
-    unsafe { GetPropW(hwnd(h), wide("IconDock.ZoneWindow.v1").as_ptr()) as usize == 1 }
+    unsafe { GetPropW(hwnd(h), w!("IconDock.ZoneWindow.v1")) as usize == 1 }
 }
 
 fn auto_sized_icon_dock(h: H) -> bool {
-    is_icon_dock(h)
-        && unsafe { GetPropW(hwnd(h), wide("IconDock.AutoSize.v1").as_ptr()) as usize == 1 }
+    is_icon_dock(h) && unsafe { GetPropW(hwnd(h), w!("IconDock.AutoSize.v1")) as usize == 1 }
 }
 
 pub fn is_icon_dock_path(path: &str) -> bool {
-    path.trim_matches('"')
+    path.trim()
+        .trim_matches('"')
         .rsplit(['\\', '/'])
         .next()
         .is_some_and(|s| s.eq_ignore_ascii_case("IconDock.exe"))
@@ -121,28 +136,20 @@ pub fn is_icon_dock_path(path: &str) -> bool {
 /// 일반 앱 창 또는 영역 배치에 참여한 IconDock 그룹인지.
 pub fn is_app_window(h: H) -> bool {
     unsafe {
-        if IsWindowVisible(hwnd(h)) == 0 || cloaked(h) {
+        if IsWindowVisible(hwnd(h)) == 0
+            || GetWindowLongW(hwnd(h), GWL_STYLE) as u32 & WS_CHILD != 0
+        {
             return false;
         }
-        if GetWindowLongW(hwnd(h), GWL_STYLE) as u32 & WS_CHILD != 0 {
+        let ex = GetWindowLongW(hwnd(h), GWL_EXSTYLE) as u32;
+        if (ex & WS_EX_TOOLWINDOW != 0
+            || (ex & WS_EX_APPWINDOW == 0 && !GetWindow(hwnd(h), GW_OWNER).is_null()))
+            && !is_icon_dock(h)
+        {
             return false;
         }
-        if !is_icon_dock(h) {
-            if !GetWindow(hwnd(h), GW_OWNER).is_null() {
-                return false;
-            }
-            if GetWindowLongW(hwnd(h), GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW != 0 {
-                return false;
-            }
-        }
+        GetWindowTextLengthW(hwnd(h)) > 0 && !excluded_class(h) && !cloaked(h)
     }
-    if title(h).is_empty() {
-        return false;
-    }
-    !matches!(
-        class(h).as_str(),
-        "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
-    )
 }
 
 /// 영역에 배치할 수 있는 창인지. 크기를 바꿀 수 없는 창(미니 모드 창 등)도 포함한다 — `place`가 위치만 옮긴다.
@@ -168,39 +175,44 @@ pub fn fixed_origin(target: &R, w: i32, h: i32) -> (i32, i32) {
 
 pub fn app_windows() -> Vec<H> {
     unsafe extern "system" fn cb(h: HWND, l: LPARAM) -> i32 {
-        let list = &mut *(l as *mut Vec<H>);
-        if is_app_window(h as H) {
-            list.push(h as H);
-        }
-        1
+        crate::guarded(0, || {
+            if is_app_window(h as H) {
+                (*(l as *mut Vec<H>)).push(h as H);
+            }
+            1
+        })
     }
     let mut list: Vec<H> = Vec::new();
     unsafe { EnumWindows(Some(cb), &mut list as *mut Vec<H> as LPARAM) };
     list
 }
 
-fn strip_exe(s: &str) -> String {
-    let s = s.to_lowercase();
-    s.strip_suffix(".exe").map(str::to_string).unwrap_or(s)
+fn strip_exe(s: &str) -> &str {
+    let split = s.len().saturating_sub(4);
+    if s.get(split..)
+        .is_some_and(|ext| ext.eq_ignore_ascii_case(".exe"))
+    {
+        &s[..split]
+    } else {
+        s
+    }
 }
 
 /// 창을 가려낼 프로세스 이름. `match`가 있으면 그것, 없으면 path의 파일 이름.
 /// 단, path가 실행 파일이 아니고(문서, URL, 스토어 앱) 제목 조건이 따로 있으면 프로세스는 따지지 않는다(None).
 pub fn program_rule(app: &App) -> Option<String> {
-    if let Some(e) = &app.exe {
-        return Some(e.clone());
-    }
-    let file = app
-        .path
+    let explicit = app.exe.as_deref().map(str::trim).filter(|v| !v.is_empty());
+    let raw = explicit.unwrap_or(&app.path);
+    let path = crate::bundle::expand_env_string(raw.trim().trim_matches('"'));
+    let file = path
+        .trim_matches('"')
         .rsplit(['\\', '/'])
         .next()
-        .unwrap_or("")
-        .trim_matches('"')
-        .to_string();
-    if app.title.is_some() && !file.to_lowercase().ends_with(".exe") {
+        .unwrap_or("");
+    if explicit.is_none() && app.title.is_some() && !file.to_ascii_lowercase().ends_with(".exe") {
         return None;
     }
-    Some(file)
+    Some(file.to_owned())
 }
 
 /// 실행 별칭과 실제 창 프로세스가 다른 프로그램(별칭, 창 프로세스). `wt.exe`로 띄운 Windows 터미널의 창은
@@ -210,34 +222,62 @@ const EXE_ALIASES: [(&str, &str); 1] = [("wt", "windowsterminal")];
 /// 창 프로세스 이름 `actual`이 지정한 프로세스 `rule`과 같은 프로그램인지(대소문자·".exe" 무시, 별칭 포함).
 pub fn same_program(actual: &str, rule: &str) -> bool {
     let (a, r) = (strip_exe(actual), strip_exe(rule));
-    a == r
+    a.eq_ignore_ascii_case(r)
+        || ((!a.is_ascii() || !r.is_ascii()) && a.to_lowercase() == r.to_lowercase())
         || EXE_ALIASES
             .iter()
-            .any(|&(alias, real)| r == alias && a == real)
+            .any(|&(alias, real)| r.eq_ignore_ascii_case(alias) && a.eq_ignore_ascii_case(real))
 }
 
-/// 창의 프로세스가 앱 지정과 맞는지(프로세스 조건이 없으면 항상 참).
-pub fn program_ok(h: H, app: &App) -> bool {
-    match program_rule(app) {
-        Some(e) => exe_name(h).is_some_and(|actual| same_program(&actual, &e)),
-        None => true,
+/// One snapshot per candidate and polling tick, independent of the number of rules.
+pub struct WindowInfo {
+    pub exe: Option<String>,
+    pub title: String,
+    pub dock: bool,
+}
+
+impl WindowInfo {
+    pub fn read(h: H) -> Self {
+        Self {
+            exe: exe_name(h),
+            title: title(h).to_lowercase(),
+            dock: is_icon_dock(h),
+        }
     }
 }
 
-/// 창 제목에 지정한 글자가 들어 있는지(제목 조건이 없으면 항상 참).
-pub fn title_ok(h: H, app: &App) -> bool {
-    match &app.title {
-        // 그룹 이름은 정확히 비교한다. "작업"이 "작업 자료" 그룹까지 잡으면 안 된다.
-        Some(t) if is_icon_dock(h) => title(h).to_lowercase() == t.to_lowercase(),
-        Some(t) => title(h).to_lowercase().contains(&t.to_lowercase()),
-        None => true,
+pub struct WindowRule {
+    program: Option<String>,
+    title: Option<String>,
+}
+
+impl WindowRule {
+    pub fn new(app: &App) -> Self {
+        Self {
+            program: program_rule(app),
+            title: app.title.as_ref().map(|t| t.to_lowercase()),
+        }
+    }
+
+    pub fn matches(&self, window: &WindowInfo) -> bool {
+        let title_ok = match &self.title {
+            Some(t) if window.dock => &window.title == t,
+            Some(t) => window.title.contains(t),
+            None => true,
+        };
+        title_ok
+            && self.program.as_ref().is_none_or(|rule| {
+                window
+                    .exe
+                    .as_ref()
+                    .is_some_and(|actual| same_program(actual, rule))
+            })
     }
 }
 
-/// 이미 떠 있는 창이 앱 지정과 일치하는지: 프로세스와 제목 조건을 모두 만족해야 한다.
-/// (제목만 보고 고르면 같은 글자가 들어간 엉뚱한 프로그램 창을 집어 오게 된다.)
-pub fn matches(h: H, app: &App) -> bool {
-    program_ok(h, app) && title_ok(h, app)
+#[cfg(test)]
+fn matches(h: H, app: &App) -> bool {
+    WindowRule::new(app).matches(&WindowInfo::read(h))
 }
 
 pub fn cursor() -> (i32, i32) {
@@ -268,25 +308,27 @@ pub struct Monitor {
 /// (Windows 설정의 번호와는 다를 수 있다.) 항상 하나 이상을 돌려준다.
 pub fn monitors() -> Vec<Monitor> {
     unsafe extern "system" fn cb(m: HMONITOR, _: HDC, _: *mut RECT, l: LPARAM) -> i32 {
-        let list = &mut *(l as *mut Vec<Monitor>);
-        let mut mi: MONITORINFOEXW = std::mem::zeroed();
-        mi.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
-        if GetMonitorInfoW(m, &mut mi as *mut MONITORINFOEXW as *mut MONITORINFO) != 0 {
-            let len = mi
-                .szDevice
-                .iter()
-                .position(|&c| c == 0)
-                .unwrap_or(mi.szDevice.len());
-            let info = &mi.monitorInfo;
-            list.push(Monitor {
-                handle: m as isize,
-                name: String::from_utf16_lossy(&mi.szDevice[..len]),
-                work: info.rcWork.into(),
-                bounds: info.rcMonitor.into(),
-                primary: info.dwFlags & 1 != 0,
-            });
-        }
-        1
+        crate::guarded(0, || {
+            let list = &mut *(l as *mut Vec<Monitor>);
+            let mut mi: MONITORINFOEXW = std::mem::zeroed();
+            mi.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+            if GetMonitorInfoW(m, &mut mi as *mut MONITORINFOEXW as *mut MONITORINFO) != 0 {
+                let len = mi
+                    .szDevice
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(mi.szDevice.len());
+                let info = &mi.monitorInfo;
+                list.push(Monitor {
+                    handle: m as isize,
+                    name: String::from_utf16_lossy(&mi.szDevice[..len]),
+                    work: info.rcWork.into(),
+                    bounds: info.rcMonitor.into(),
+                    primary: info.dwFlags & 1 != 0,
+                });
+            }
+            1
+        })
     }
     let mut list: Vec<Monitor> = Vec::new();
     unsafe {
@@ -298,16 +340,20 @@ pub fn monitors() -> Vec<Monitor> {
         )
     };
     if list.is_empty() {
-        let m = unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTONEAREST) };
+        let m = unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) };
+        let area = work_area(m);
         list.push(Monitor {
             handle: m as isize,
             name: String::new(),
-            work: work_area(m),
-            bounds: work_area(m),
+            work: area,
+            bounds: area,
             primary: true,
         });
     }
-    list.sort_by_key(|m| (!m.primary, m.bounds.l, m.bounds.t));
+    list.sort_by(|a, b| {
+        (!a.primary, a.bounds.l, a.bounds.t, &a.name)
+            .cmp(&(!b.primary, b.bounds.l, b.bounds.t, &b.name))
+    });
     list
 }
 
@@ -351,7 +397,14 @@ pub fn target_monitor(tpl: &Template, fallback: usize, count: usize) -> usize {
 /// 비율 경계 f의 기준점을 `work.l + round(f × (너비 - gap))`로 두고, 영역은 앞 경계의 기준점 + gap에서 시작해
 /// 뒤 경계의 기준점에서 끝난다. 그래서 왼쪽 여백 = gap, 오른쪽 여백 = 너비 - (너비 - gap) = gap, 사이 간격 = gap이다.
 pub fn zone_rects(work: &R, zones: &[Zone], gap: i32) -> Vec<R> {
-    let gap = gap.max(0);
+    // Keep space for even the narrowest zone on small work areas.
+    let mut gap = gap.clamp(0, crate::config::MAX_GAP);
+    for z in zones {
+        for (len, fraction) in [(work.w(), z.w), (work.h(), z.h)] {
+            let limit = ((len as f64 * fraction - 1.0) / (1.0 + fraction)).floor() as i32;
+            gap = gap.min(limit.max(0));
+        }
+    }
     let (aw, ah) = ((work.w() - gap) as f64, (work.h() - gap) as f64);
     let x = |f: f64| work.l + (f * aw).round() as i32;
     let y = |f: f64| work.t + (f * ah).round() as i32;
@@ -377,11 +430,22 @@ pub fn hit_index(rects: &[R], x: i32, y: i32) -> Option<usize> {
         .map(|(i, _)| i)
 }
 
+fn tolerance(zone: &R) -> i32 {
+    let mon = monitor_handle_at(zone.l + zone.w() / 2, zone.t + zone.h() / 2);
+    let (mut dpi, mut y) = (0, 0);
+    if unsafe { GetDpiForMonitor(mon as HMONITOR, MDT_EFFECTIVE_DPI, &mut dpi, &mut y) } != 0
+        || dpi == 0
+    {
+        return 24;
+    }
+    ((24 * dpi + 48) / 96) as i32
+}
+
 /// 창(`frame`)이 영역에 "배치되어 있다"고 볼 수 있는지. 크기 조절이 되는 창은 네 변이 모두 영역과 거의 같아야 하고,
 /// 크기가 고정된 창은 `place`가 놓는 자리(영역 가운데)에 있어야 한다.
 pub fn sits_in(frame: &R, zone: &R, resizable: bool) -> bool {
-    const TOLERANCE: i32 = 24;
-    let near = |a: i32, b: i32| (a - b).abs() <= TOLERANCE;
+    let tol = tolerance(zone);
+    let near = |a: i32, b: i32| (a - b).abs() <= tol;
     if resizable {
         near(frame.l, zone.l)
             && near(frame.t, zone.t)
@@ -395,28 +459,57 @@ pub fn sits_in(frame: &R, zone: &R, resizable: bool) -> bool {
 
 /// 자동 크기 IconDock은 영역의 왼쪽 위를 기준으로 배치하고 내용에 맞춰 크기만 바뀐다.
 fn dock_sits_in(frame: &R, zone: &R) -> bool {
-    const TOLERANCE: i32 = 24;
-    (frame.l - zone.l).abs() <= TOLERANCE
-        && (frame.t - zone.t).abs() <= TOLERANCE
-        && frame.r <= zone.r + TOLERANCE
-        && frame.b <= zone.b + TOLERANCE
+    let tol = tolerance(zone);
+    (frame.l - zone.l).abs() <= tol
+        && (frame.t - zone.t).abs() <= tol
+        && frame.r <= zone.r + tol
+        && frame.b <= zone.b + tol
 }
 
 /// 지금 이 영역에 배치되어 있는 창(가장 위에 있는 것). `skip`에 든 창은 건너뛴다.
+#[cfg(test)]
 pub fn window_in_zone(zone: &R, skip: &[H]) -> Option<H> {
-    app_windows().into_iter().find(|h| {
-        let frame = frame_rect(*h).unwrap_or_else(|| window_rect(*h));
-        !skip.contains(h)
-            && unsafe { IsIconic(hwnd(*h)) } == 0
-            && if auto_sized_icon_dock(*h) {
-                dock_sits_in(&frame, zone)
-            } else {
-                sits_in(&frame, zone, is_resizable(*h))
-            }
+    window_in_snapshot(&app_windows(), zone, skip)
+}
+
+pub fn window_in_snapshot(windows: &[H], zone: &R, skip: &[H]) -> Option<H> {
+    windows.iter().copied().find(|&h| {
+        if skip.contains(&h) || unsafe { IsIconic(hwnd(h)) } != 0 {
+            return false;
+        }
+        let frame = visible_frame(h).1;
+        if auto_sized_icon_dock(h) {
+            dock_sits_in(&frame, zone)
+        } else {
+            sits_in(&frame, zone, is_resizable(h))
+        }
     })
 }
 
-fn window_rect(h: H) -> R {
+pub fn capture_path(h: H, me: Option<&str>) -> Option<String> {
+    let path = exe_path(h)?;
+    let key = path.to_lowercase();
+    if key.ends_with("\\applicationframehost.exe") || me == Some(&key) {
+        return None;
+    }
+    Some(stable_store_path(path, &key))
+}
+
+fn stable_store_path(path: String, key: &str) -> String {
+    if key.contains("\\windowsapps\\microsoft.windowsterminal")
+        && key.ends_with("\\windowsterminal.exe")
+    {
+        if let Some(alias) = std::env::var_os("LOCALAPPDATA")
+            .map(|d| std::path::PathBuf::from(d).join("Microsoft\\WindowsApps\\wt.exe"))
+            .filter(|p| p.exists())
+        {
+            return alias.to_string_lossy().into_owned();
+        }
+    }
+    path
+}
+
+pub fn window_rect(h: H) -> R {
     let mut r: RECT = unsafe { std::mem::zeroed() };
     unsafe { GetWindowRect(hwnd(h), &mut r) };
     r.into()
@@ -436,13 +529,99 @@ fn frame_rect(h: H) -> Option<R> {
     (hr == 0).then(|| r.into())
 }
 
-/// 창의 "보이는" 테두리가 `target`에 정확히 맞도록 배치한다.
-/// Windows가 이동을 거부하면 그 오류 코드를 돌려준다(관리자 권한으로 뜬 창은 ERROR_ACCESS_DENIED).
-pub fn place(h: H, target: &R, raise: bool) -> Result<(), u32> {
-    if target.w() <= 0 || target.h() <= 0 {
+// DWM can return a frame from before a restore or a monitor transition.
+fn checked_frame(wr: R, fr: R) -> R {
+    let margins = [
+        fr.l.saturating_sub(wr.l),
+        fr.t.saturating_sub(wr.t),
+        wr.r.saturating_sub(fr.r),
+        wr.b.saturating_sub(fr.b),
+    ];
+    if fr.l < fr.r && fr.t < fr.b && margins.into_iter().all(|v| (0..=64).contains(&v)) {
+        fr
+    } else {
+        wr
+    }
+}
+
+fn visible_frame(h: H) -> (R, R) {
+    let wr = window_rect(h);
+    (wr, frame_rect(h).map_or(wr, |fr| checked_frame(wr, fr)))
+}
+
+unsafe fn restore_for_placement(h: HWND) -> Result<(), u32> {
+    if IsHungAppWindow(h) != 0 {
+        return Err(ERROR_TIMEOUT);
+    }
+    let restored = || IsIconic(h) == 0 && IsZoomed(h) == 0;
+    if restored() {
         return Ok(());
     }
-    let set_pos = |x: i32, y: i32, w: i32, height: i32, flags| unsafe {
+    let mut placement: WINDOWPLACEMENT = std::mem::zeroed();
+    placement.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
+    if GetWindowPlacement(h, &mut placement) == 0 {
+        return Err(GetLastError());
+    }
+    placement.showCmd = SW_SHOWNOACTIVATE as u32;
+    placement.flags = WPF_ASYNCWINDOWPLACEMENT;
+    if SetWindowPlacement(h, &placement) == 0 {
+        return Err(GetLastError());
+    }
+    // The restore may have been posted to another GUI queue. Never resize a minimized rect.
+    for _ in 0..10 {
+        if restored() {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(8));
+    }
+    if restored() {
+        Ok(())
+    } else {
+        Err(ERROR_TIMEOUT)
+    }
+}
+
+unsafe fn prepare_dock(h: HWND, target: &R, automatic: bool) -> Result<(), u32> {
+    static FIT: OnceLock<u32> = OnceLock::new();
+    static PREPARE: OnceLock<u32> = OnceLock::new();
+    let (message, width, height) = if automatic {
+        (
+            *FIT.get_or_init(|| RegisterWindowMessageW(w!("IconDock.FitZone.v1"))),
+            target.w() as usize,
+            target.h() as isize,
+        )
+    } else {
+        (
+            *PREPARE.get_or_init(|| RegisterWindowMessageW(w!("IconDock.PrepareZone.v1"))),
+            0,
+            0,
+        )
+    };
+    if message == 0 {
+        return Err(ERROR_NOT_SUPPORTED);
+    }
+    let mut ready = 0;
+    SetLastError(0);
+    if SendMessageTimeoutW(h, message, width, height, SMTO_ABORTIFHUNG, 500, &mut ready) == 0 {
+        return Err(match GetLastError() {
+            ERROR_ACCESS_DENIED => ERROR_ACCESS_DENIED,
+            0 => ERROR_TIMEOUT,
+            err => err,
+        });
+    }
+    if ready != 1 {
+        return Err(ERROR_NOT_SUPPORTED);
+    }
+    Ok(())
+}
+
+/// Move the visible frame without activating a background window.
+pub fn place(h: H, target: &R, raise: bool) -> Result<(), u32> {
+    if target.w() <= 0 || target.h() <= 0 {
+        return Err(ERROR_INVALID_PARAMETER);
+    }
+    let flags = SWP_NOACTIVATE | if raise { 0 } else { SWP_NOZORDER };
+    let set_pos = |x, y, w, height, flags| unsafe {
         if SetWindowPos(hwnd(h), HWND_TOP, x, y, w, height, flags) == 0 {
             Err(GetLastError())
         } else {
@@ -450,50 +629,31 @@ pub fn place(h: H, target: &R, raise: bool) -> Result<(), u32> {
         }
     };
     unsafe {
-        if is_icon_dock(h) {
-            // 새 IconDock은 내용 전체를 비율 축소한 뒤 위치만 배치한다. 자동 크기를 해제하지 않는다.
-            // 이전 버전과의 호환 메시지는 해당 버전에서만 사용한다.
-            let automatic = auto_sized_icon_dock(h);
-            let message = RegisterWindowMessageW(
-                wide(if automatic {
-                    "IconDock.FitZone.v1"
-                } else {
-                    "IconDock.PrepareZone.v1"
-                })
-                .as_ptr(),
-            );
-            let (width, height) = if automatic {
-                (target.w() as usize, target.h() as isize)
+        let dock = is_icon_dock(h);
+        let automatic = dock && auto_sized_icon_dock(h);
+        if dock {
+            // Verify the marker before moving even an auto-sized tool window.
+            prepare_dock(hwnd(h), target, automatic)?;
+        }
+        restore_for_placement(hwnd(h))?;
+        let resize = is_resizable(h);
+        for _ in 0..2 {
+            let (wr, fr) = visible_frame(h);
+            let (ml, mt) = (fr.l - wr.l, fr.t - wr.t);
+            if resize {
+                if fr == *target {
+                    break;
+                }
+                let (mr, mb) = (wr.r - fr.r, wr.b - fr.b);
+                set_pos(
+                    target.l - ml,
+                    target.t - mt,
+                    target.w() + ml + mr,
+                    target.h() + mt + mb,
+                    flags,
+                )?;
             } else {
-                (0, 0)
-            };
-            let mut ready = 0usize;
-            if message == 0
-                || SendMessageTimeoutW(
-                    hwnd(h),
-                    message,
-                    width,
-                    height,
-                    SMTO_ABORTIFHUNG,
-                    500,
-                    &mut ready,
-                ) == 0
-                || ready != 1
-            {
-                return Ok(());
-            }
-        }
-        if IsIconic(hwnd(h)) != 0 || IsZoomed(hwnd(h)) != 0 {
-            ShowWindow(hwnd(h), SW_RESTORE);
-        }
-        let flags = SWP_NOACTIVATE | if raise { 0 } else { SWP_NOZORDER };
-        if !is_resizable(h) {
-            // 크기가 고정된 창: 크기는 그대로 두고 영역 안으로 위치만 옮긴다.
-            // 다른 배율의 모니터로 넘어가면 창이 스스로 크기를 바꾸므로 한 번 더 맞춘다.
-            for _ in 0..2 {
-                let wr = window_rect(h);
-                let fr = frame_rect(h).unwrap_or(wr);
-                let (x, y) = if auto_sized_icon_dock(h) {
+                let (x, y) = if automatic {
                     (target.l, target.t)
                 } else {
                     fixed_origin(target, fr.w(), fr.h())
@@ -501,31 +661,12 @@ pub fn place(h: H, target: &R, raise: bool) -> Result<(), u32> {
                 if (fr.l, fr.t) == (x, y) {
                     break;
                 }
-                set_pos(
-                    x - (fr.l - wr.l),
-                    y - (fr.t - wr.t),
-                    0,
-                    0,
-                    flags | SWP_NOSIZE,
-                )?;
+                let dpi = GetDpiForWindow(hwnd(h));
+                set_pos(x - ml, y - mt, 0, 0, flags | SWP_NOSIZE)?;
+                if automatic && dpi != GetDpiForWindow(hwnd(h)) {
+                    prepare_dock(hwnd(h), target, true)?;
+                }
             }
-            return Ok(());
-        }
-        // 모니터마다 배율이 다르면 이동 후 테두리 두께가 바뀌므로 한 번 더 맞춘다.
-        for _ in 0..2 {
-            let wr = window_rect(h);
-            let fr = frame_rect(h).unwrap_or(wr);
-            if fr == *target {
-                break;
-            }
-            let (ml, mt, mr, mb) = (fr.l - wr.l, fr.t - wr.t, wr.r - fr.r, wr.b - fr.b);
-            set_pos(
-                target.l - ml,
-                target.t - mt,
-                target.w() + ml + mr,
-                target.h() + mt + mb,
-                flags,
-            )?;
         }
     }
     Ok(())
@@ -600,22 +741,32 @@ fn os_build() -> u32 {
 /// 135 = SetPreferredAppMode(AllowDark), 136 = FlushMenuThemes). Windows 10 1903(18362) 이상에서만 부른다 —
 /// 그보다 옛 버전에서는 같은 번호가 다른 함수라 부르면 안 된다. 함수가 없으면 조용히 넘어간다(밝은 메뉴 그대로).
 pub fn allow_dark_menus() {
-    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
-    if os_build() < 18362 {
-        return;
-    }
-    unsafe {
-        let lib = LoadLibraryW(wide("uxtheme.dll").as_ptr());
+    use windows_sys::Win32::System::LibraryLoader::{
+        GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
+    };
+    type Flush = unsafe extern "system" fn();
+    static FLUSH: OnceLock<Option<Flush>> = OnceLock::new();
+    let flush = FLUSH.get_or_init(|| unsafe {
+        if os_build() < 18362 {
+            return None;
+        }
+        // Keep this module loaded for the lifetime of the function pointer.
+        let lib = LoadLibraryExW(
+            w!("uxtheme.dll"),
+            std::ptr::null_mut(),
+            LOAD_LIBRARY_SEARCH_SYSTEM32,
+        );
         if lib.is_null() {
-            return;
+            return None;
         }
         let ordinal = |n: usize| GetProcAddress(lib, n as *const u8);
-        if let (Some(set_mode), Some(flush)) = (ordinal(135), ordinal(136)) {
-            let set_mode: unsafe extern "system" fn(i32) -> i32 = std::mem::transmute(set_mode);
-            let flush: unsafe extern "system" fn() = std::mem::transmute(flush);
-            set_mode(1); // AllowDark: 시스템이 다크 모드일 때만 어둡게
-            flush();
-        }
+        let set_mode: unsafe extern "system" fn(i32) -> i32 = std::mem::transmute(ordinal(135)?);
+        let flush: Flush = std::mem::transmute(ordinal(136)?);
+        set_mode(1);
+        Some(flush)
+    });
+    if let Some(flush) = flush {
+        unsafe { flush() };
     }
 }
 
@@ -653,6 +804,66 @@ mod tests {
             h,
             app: None,
         }
+    }
+
+    #[test]
+    fn stale_dwm_rects_are_ignored() {
+        let wr = R {
+            l: -50,
+            t: -600,
+            r: 500,
+            b: 100,
+        };
+        let fr = R {
+            l: -42,
+            t: -600,
+            r: 492,
+            b: 92,
+        };
+        assert_eq!(checked_frame(wr, fr), fr);
+        for invalid in [
+            R { l: -51, ..fr },
+            R { t: -535, ..fr },
+            R { r: 501, ..fr },
+            R { b: i32::MIN, ..fr },
+            R { r: -42, ..fr },
+        ] {
+            assert_eq!(checked_frame(wr, invalid), wr);
+        }
+    }
+
+    #[test]
+    fn excessive_gaps_never_invert_small_zones() {
+        let work = R {
+            l: -200,
+            t: 5,
+            r: -100,
+            b: 75,
+        };
+        let rects = zone_rects(
+            &work,
+            &[zone(0.0, 0.0, 0.1, 0.5), zone(0.1, 0.0, 0.9, 1.0)],
+            i32::MAX,
+        );
+        assert!(rects
+            .iter()
+            .all(|r| r.w() > 0 && r.h() > 0 && r.l >= work.l && r.r <= work.r));
+    }
+
+    #[test]
+    fn blank_override_and_expanded_executables_use_the_file_name() {
+        let mut app = App {
+            path: "%ComSpec%".into(),
+            args: String::new(),
+            exe: Some("   ".into()),
+            title: Some("test".into()),
+            reuse: true,
+        };
+        let expected = std::env::var("ComSpec").unwrap();
+        let name = expected.rsplit('\\').next().unwrap();
+        assert_eq!(program_rule(&app).as_deref(), Some(name));
+        app.exe = Some(r"C:\folder\alt.exe".into());
+        assert_eq!(program_rule(&app).as_deref(), Some("alt.exe"));
     }
 
     #[test]

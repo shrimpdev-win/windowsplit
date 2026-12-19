@@ -59,6 +59,7 @@ const I18N = {
     hintPaint: '빈 칸을 끌면 새 영역이 생깁니다.',
     hintDrag: '창을 놓으려면 창 제목 표시줄을 {0} 키를 누른 채 끌어 영역에 놓으세요.',
     hintDragNone: '창을 놓으려면 창 제목 표시줄을 그냥 끌면 영역이 나타납니다 — 원하는 영역에 놓으세요.',
+    hintDragOff: '드래그 배치가 꺼져 있습니다.', dragOff: '사용 안 함',
     hintSend: '{0}로 보낼 수도 있습니다.', numWord: '번호',
     hintSel: '영역 {0} 선택됨 — 끌어서 옮기기(다른 영역 위에 놓으면 자리 바꿈), 가장자리로 크기 조절 · 키보드: 화살표 이동, Shift+화살표 크기, Del 삭제, Shift+F10 메뉴',
     hintEmpty: '빈 칸을 끌어 첫 영역을 칠하거나, 위쪽 도구 줄의 분할 모양에서 골라 보세요.',
@@ -75,8 +76,8 @@ const I18N = {
     pathPh: '경로·명령·URL (예: notepad)', pathTip: '실행할 프로그램 경로나 명령, URL — Enter로 적용',
     primaryShort: '주', primaryMon: '주 모니터', saveTip: '저장 (Ctrl+S)', zoneDeleted: '영역 {0} 삭제됨 — Ctrl+Z로 되돌리기',
     // 켜기 상태, 첫 실행 안내, 영역별 테스트 결과, 키보드, 확인 대화상자
-    zoneN: '영역 {0}', stOn: '지금 켜짐', stOff: '꺼져 있음', stOffSub: '켜야 {0}·단축키에 쓰입니다', dragUse: '{0} 끌기', dragUseNone: '창 끌기',
-    stNew: '아직 저장 전', stNewSub: '저장하고 켜야 {0}·단축키에 쓰입니다',
+    zoneN: '영역 {0}', stOn: '지금 켜짐', stOff: '꺼져 있음', stOffSub: '켜야 {0}·단축키에 쓰입니다', stOffSubNoDrag: '켜야 단축키에 쓰입니다', dragUse: '{0} 끌기', dragUseNone: '창 끌기',
+    stNew: '아직 저장 전', stNewSub: '저장하고 켜야 {0}·단축키에 쓰입니다', stNewSubNoDrag: '저장하고 켜야 단축키에 쓰입니다',
     stNoTray: 'WindowSplit이 실행 중이 아닙니다', stNoTraySub: '트레이 프로그램을 실행하면 여기서 템플릿을 켤 수 있습니다',
     actOn: '이 템플릿 켜기', actSaveOn: '저장하고 켜기', actBusy: '켜는 중…', actNow: '지금 켜기',
     turnedOn: "'{0}' 템플릿을 켰습니다.", savedOff: "저장했습니다. 새 템플릿 '{0}'은(는) 아직 꺼져 있습니다.",
@@ -90,7 +91,7 @@ const I18N = {
     fillSame: '영역에 놓인 창이 이미 지정한 앱과 같습니다.', fillErr: '창 배치를 읽지 못했습니다.',
     p2s: '2분할', p3s: '3분할', p21s: '2:1', pMains: '주+보조', tplMore: '템플릿 설정 펼치기', tplMoreTip: '모니터·단축키 설정 보기',
     fixIt: '고치기', reuseOff: '재사용 끄기', renameTip: '이름을 눌러 고칠 수 있습니다',
-    newT: '0.9에서 바뀐 점', newLead: '지금 쓰던 템플릿과 설정은 그대로입니다. 새로 생긴 것만 짧게 알려 드립니다.',
+    newT: '{0}에서 바뀐 점', newLead: '지금 쓰던 템플릿과 설정은 그대로입니다. 새로 생긴 것만 짧게 알려 드립니다.',
     newS1T: '켜진 템플릿이 보입니다', newS1: '탭의 초록 점이 지금 쓰는 템플릿입니다. 오른쪽 카드의 [이 템플릿 켜기]로 바로 바꿀 수 있습니다.',
     newS2T: '지금 배치 가져오기', newS2: '창을 영역에 놓아 둔 뒤 아래 [지금 배치 가져오기]를 누르면 그 앱들이 영역에 들어갑니다.',
     newS3T: '테스트 결과를 영역별로', newS3: '[테스트 실행]에서 실패한 영역과 까닭이 보이고, [고치기]로 바로 그 칸에 갑니다. 다크 모드와 키보드 조작도 추가됐습니다.',
@@ -101,6 +102,7 @@ const I18N = {
     whyLaunch: '실행하지 못했습니다. 경로나 명령이 맞는지 확인하세요.',
     hintSelMid: '영역 {0} — 끌어서 옮기기·가장자리로 크기 · 화살표 이동 · Shift+화살표 크기 · Del 삭제',
     hintSelShort: '영역 {0} · 화살표 이동 · Shift+화살표 크기 · Del',
+    advOpts: '실행 옵션', kGlobal: '전역 단축키', gcols: '가로 칸 수', grows: '세로 칸 수', testTimeout: '테스트 응답을 기다리는 시간이 초과되었습니다.',
     kEditor: '편집기 키', kRegions: '구역 이동', kZoneEdit: '영역 옮기기 · 크기', kArrows: '화살표',
     hkPressEnter: 'Enter를 누른 다음 새 조합을 누르세요.', hkRisky: '다른 프로그램의 단축키(예: VS Code)를 가로챌 수 있습니다. Ctrl+Alt 조합을 권합니다.',
     runAllTpl: '{0}: 이 템플릿을 켜고 앱을 모두 실행합니다.', runAllGlobal: '{0}: 마우스가 있는 화면에 켜진 템플릿의 앱을 모두 실행합니다.',
@@ -160,6 +162,7 @@ const I18N = {
     hintPaint: 'Drag across empty cells to add a zone.',
     hintDrag: 'To place a window, hold {0} while dragging its title bar and drop it on a zone.',
     hintDragNone: 'To place a window, just drag its title bar — the zones appear; drop it on one.',
+    hintDragOff: 'Drag placement is turned off.', dragOff: 'Off',
     hintSend: 'Or send it with {0}.', numWord: 'number',
     hintSel: 'Zone {0} selected — drag to move (drop on another zone to swap), drag the edges to resize · Keyboard: arrows move, Shift+arrows resize, Delete removes, Shift+F10 opens the menu',
     hintEmpty: 'Drag across empty cells to paint your first zone, or pick a split layout in the toolbar above.',
@@ -176,8 +179,8 @@ const I18N = {
     pathPh: 'Path, command or URL (e.g. notepad)', pathTip: 'Program path, command or URL to launch — press Enter to apply',
     primaryShort: 'Main', primaryMon: 'Primary', saveTip: 'Save (Ctrl+S)', zoneDeleted: 'Deleted zone {0} — Ctrl+Z to undo',
     // 켜기 상태, 첫 실행 안내, 영역별 테스트 결과, 키보드, 확인 대화상자
-    zoneN: 'Zone {0}', stOn: 'On now', stOff: 'Off', stOffSub: 'Turn it on to use it with {0} and hotkeys', dragUse: '{0}+drag', dragUseNone: 'window dragging',
-    stNew: 'Not saved yet', stNewSub: 'Save and turn it on to use it with {0} and hotkeys',
+    zoneN: 'Zone {0}', stOn: 'On now', stOff: 'Off', stOffSub: 'Turn it on to use it with {0} and hotkeys', stOffSubNoDrag: 'Turn it on to use it with hotkeys', dragUse: '{0}+drag', dragUseNone: 'window dragging',
+    stNew: 'Not saved yet', stNewSub: 'Save and turn it on to use it with {0} and hotkeys', stNewSubNoDrag: 'Save and turn it on to use it with hotkeys',
     stNoTray: 'WindowSplit is not running', stNoTraySub: 'Start the tray app to turn templates on from here',
     actOn: 'Turn on this template', actSaveOn: 'Save and turn on', actBusy: 'Turning on…', actNow: 'Turn on now',
     turnedOn: "Turned on '{0}'.", savedOff: "Saved. The new template '{0}' is still off.",
@@ -187,11 +190,11 @@ const I18N = {
     introS2T: 'Save and turn on', introS2: 'Click “Save and turn on” (or “Turn on this template” once saved) in the card on the right to start using the layout.',
     introS3T: 'Send windows to zones', introGo: 'Get started', introAgain: 'Show the intro again',
     fill: 'Use current windows', fillTip: 'Assigns the program of the window currently sitting in each zone to that zone. Put windows in the zones first.',
-    fillDone: 'Assigned the current windows to zone {0}. Save to apply.', fillNone: 'No windows are sitting in the zones. Put windows in the zones first, then try again.',
+    fillDone: ([zones, count]) => `Assigned the current windows to ${count === 1 ? 'zone' : 'zones'} ${zones}. Save to apply.`, fillNone: 'No windows are sitting in the zones. Put windows in the zones first, then try again.',
     fillSame: 'The windows in the zones already match the assigned apps.', fillErr: 'Could not read the window layout.',
     p2s: '2 col', p3s: '3 col', p21s: '2:1', pMains: 'Main+2', tplMore: 'Show template settings', tplMoreTip: 'Show monitor and hotkey settings',
     fixIt: 'Fix', reuseOff: 'Turn off reuse', renameTip: 'Click the name to rename',
-    newT: 'What’s new in 0.9', newLead: 'Your templates and settings are unchanged. Here is what is new.',
+    newT: 'What’s new in {0}', newLead: 'Your templates and settings are unchanged. Here is what is new.',
     newS1T: 'See which template is on', newS1: 'The green dot on a tab marks the template in use. Switch with “Turn on this template” in the card on the right.',
     newS2T: 'Use current windows', newS2: 'Put windows in the zones, then click “Use current windows” at the bottom to assign those apps.',
     newS3T: 'Test results per zone', newS3: '“Test run” shows which zone failed and why, and “Fix” takes you to that field. Dark mode and keyboard controls were added too.',
@@ -202,6 +205,7 @@ const I18N = {
     whyLaunch: 'The app couldn’t be started. Check the path or command.',
     hintSelMid: 'Zone {0} — drag to move, edges to resize · Arrows: move · Shift+arrows: resize · Delete',
     hintSelShort: 'Zone {0} · Arrows move · Shift+arrows resize · Del',
+    advOpts: 'Launch options', kGlobal: 'Global shortcuts', gcols: 'Grid columns', grows: 'Grid rows', testTimeout: 'The test timed out.',
     kEditor: 'Editor keys', kRegions: 'Jump between areas', kZoneEdit: 'Move / resize a zone', kArrows: 'Arrows',
     hkPressEnter: 'Press Enter, then the new combination.', hkRisky: 'This may take over another app’s shortcut (e.g. in VS Code). A Ctrl+Alt combination is safer.',
     runAllTpl: '{0}: turns this template on and launches all its apps.', runAllGlobal: '{0}: launches the apps of the template that is on for the screen under the mouse.',
@@ -261,6 +265,7 @@ const I18N = {
     hintPaint: '拖动空白格子可添加新区域。',
     hintDrag: '要放置窗口：按住 {0} 拖动窗口标题栏，放到区域上。',
     hintDragNone: '要放置窗口：直接拖动窗口标题栏即会显示区域，放到区域上即可。',
+    hintDragOff: '拖动放置已关闭。', dragOff: '关闭',
     hintSend: '也可以按 {0} 发送。', numWord: '数字',
     hintSel: '已选择区域 {0} — 拖动可移动（放到其他区域上可交换位置），拖动边缘可调整大小 · 键盘：方向键移动，Shift+方向键调整大小，Del 删除，Shift+F10 菜单',
     hintEmpty: '拖动空白格子绘制第一个区域，或从上方工具栏的分割样式中选择。',
@@ -277,8 +282,8 @@ const I18N = {
     pathPh: '路径、命令或 URL（例如 notepad）', pathTip: '要启动的程序路径、命令或 URL — 按 Enter 应用',
     primaryShort: '主', primaryMon: '主显示器', saveTip: '保存 (Ctrl+S)', zoneDeleted: '已删除区域 {0} — 按 Ctrl+Z 撤销',
     // 켜기 상태, 첫 실행 안내, 영역별 테스트 결과, 키보드, 확인 대화상자
-    zoneN: '区域 {0}', stOn: '已启用', stOff: '未启用', stOffSub: '启用后才能用于{0}和快捷键', dragUse: '{0}+拖动', dragUseNone: '拖动窗口',
-    stNew: '尚未保存', stNewSub: '保存并启用后才能用于{0}和快捷键',
+    zoneN: '区域 {0}', stOn: '已启用', stOff: '未启用', stOffSub: '启用后才能用于{0}和快捷键', stOffSubNoDrag: '启用后才能用于快捷键', dragUse: '{0}+拖动', dragUseNone: '拖动窗口',
+    stNew: '尚未保存', stNewSub: '保存并启用后才能用于{0}和快捷键', stNewSubNoDrag: '保存并启用后才能用于快捷键',
     stNoTray: 'WindowSplit 未在运行', stNoTraySub: '运行托盘程序后即可在这里启用模板',
     actOn: '启用此模板', actSaveOn: '保存并启用', actBusy: '正在启用…', actNow: '立即启用',
     turnedOn: '已启用模板“{0}”。', savedOff: '已保存。新模板“{0}”尚未启用。',
@@ -292,7 +297,7 @@ const I18N = {
     fillSame: '区域中的窗口与已指定的应用相同。', fillErr: '无法读取窗口布局。',
     p2s: '两栏', p3s: '三栏', p21s: '2:1', pMains: '主+辅', tplMore: '展开模板设置', tplMoreTip: '查看显示器和快捷键设置',
     fixIt: '修复', reuseOff: '关闭复用', renameTip: '点击名称即可修改',
-    newT: '0.9 的新变化', newLead: '你的模板和设置保持不变。下面简单介绍新功能。',
+    newT: '{0} 的新变化', newLead: '你的模板和设置保持不变。下面简单介绍新功能。',
     newS1T: '能看到启用中的模板', newS1: '标签上的绿点表示正在使用的模板。可用右侧卡片中的“启用此模板”直接切换。',
     newS2T: '读取当前布局', newS2: '把窗口放进区域后，点击底部的“读取当前布局”，这些应用就会填入区域。',
     newS3T: '按区域显示测试结果', newS3: '“测试运行”会显示失败的区域和原因，点“修复”可直接跳到对应输入框。还新增了深色模式和键盘操作。',
@@ -303,6 +308,7 @@ const I18N = {
     whyLaunch: '无法启动应用。请检查路径或命令是否正确。',
     hintSelMid: '区域 {0} — 拖动移动、拖边缘调整大小 · 方向键移动 · Shift+方向键调整大小 · Del 删除',
     hintSelShort: '区域 {0} · 方向键移动 · Shift+方向键调整大小 · Del',
+    advOpts: '启动选项', kGlobal: '全局快捷键', gcols: '网格列数', grows: '网格行数', testTimeout: '测试响应超时。',
     kEditor: '编辑器按键', kRegions: '在各部分间切换', kZoneEdit: '移动 / 调整区域', kArrows: '方向键',
     hkPressEnter: '请先按 Enter，再按新的组合键。', hkRisky: '可能会抢占其他程序的快捷键（例如 VS Code）。建议使用 Ctrl+Alt 组合。',
     runAllTpl: '{0}：启用此模板并启动其全部应用。', runAllGlobal: '{0}：启动鼠标所在屏幕上已启用模板的应用。',
@@ -362,6 +368,7 @@ const I18N = {
     hintPaint: '空きマスをドラッグするとゾーンを追加できます。',
     hintDrag: 'ウィンドウを置くには、{0} キーを押しながらタイトルバーをドラッグしてゾーンに置きます。',
     hintDragNone: 'ウィンドウを置くには、タイトルバーをドラッグするとゾーンが表示されるので、そこに置きます。',
+    hintDragOff: 'ドラッグ配置はオフになっています。', dragOff: 'オフ',
     hintSend: '{0} で送ることもできます。', numWord: '番号',
     hintSel: 'ゾーン {0} を選択中 — ドラッグで移動 (他のゾーンに重ねると入れ替え)、端でサイズ変更 · キーボード: 矢印で移動、Shift+矢印でサイズ、Del 削除、Shift+F10 メニュー',
     hintEmpty: '空きマスをドラッグして最初のゾーンを塗るか、上のツールバーの分割パターンから選んでください。',
@@ -378,8 +385,8 @@ const I18N = {
     pathPh: 'パス・コマンド・URL (例: notepad)', pathTip: '起動するプログラムのパス、コマンド、URL — Enter で適用',
     primaryShort: '主', primaryMon: 'メイン', saveTip: '保存 (Ctrl+S)', zoneDeleted: 'ゾーン {0} を削除しました — Ctrl+Z で元に戻す',
     // 켜기 상태, 첫 실행 안내, 영역별 테스트 결과, 키보드, 확인 대화상자
-    zoneN: 'ゾーン {0}', stOn: '有効', stOff: '無効', stOffSub: '有効にすると{0}やショートカットで使えます', dragUse: '{0}+ドラッグ', dragUseNone: 'ウィンドウのドラッグ',
-    stNew: 'まだ保存していません', stNewSub: '保存して有効にすると{0}やショートカットで使えます',
+    zoneN: 'ゾーン {0}', stOn: '有効', stOff: '無効', stOffSub: '有効にすると{0}やショートカットで使えます', stOffSubNoDrag: '有効にするとショートカットで使えます', dragUse: '{0}+ドラッグ', dragUseNone: 'ウィンドウのドラッグ',
+    stNew: 'まだ保存していません', stNewSub: '保存して有効にすると{0}やショートカットで使えます', stNewSubNoDrag: '保存して有効にするとショートカットで使えます',
     stNoTray: 'WindowSplit が実行されていません', stNoTraySub: 'トレイのプログラムを起動すると、ここからテンプレートを有効にできます',
     actOn: 'このテンプレートを有効にする', actSaveOn: '保存して有効にする', actBusy: '有効にしています…', actNow: '今すぐ有効にする',
     turnedOn: 'テンプレート「{0}」を有効にしました。', savedOff: '保存しました。新しいテンプレート「{0}」はまだ無効です。',
@@ -393,7 +400,7 @@ const I18N = {
     fillSame: 'ゾーンのウィンドウは指定済みのアプリと同じです。', fillErr: 'ウィンドウの配置を読み取れませんでした。',
     p2s: '2分割', p3s: '3分割', p21s: '2:1', pMains: 'メイン+2', tplMore: 'テンプレート設定を開く', tplMoreTip: 'モニターとショートカットの設定を表示',
     fixIt: '修正', reuseOff: '再利用をオフ', renameTip: '名前をクリックして変更できます',
-    newT: '0.9 の変更点', newLead: '今のテンプレートと設定はそのままです。新しくなった点だけ短くご紹介します。',
+    newT: '{0} の変更点', newLead: '今のテンプレートと設定はそのままです。新しくなった点だけ短くご紹介します。',
     newS1T: '有効なテンプレートが見えます', newS1: 'タブの緑の点が使用中のテンプレートです。右のカードの「このテンプレートを有効にする」ですぐ切り替えられます。',
     newS2T: '今の配置を取り込む', newS2: 'ウィンドウをゾーンに置いてから、下の「今の配置を取り込む」を押すと、そのアプリがゾーンに入ります。',
     newS3T: 'ゾーンごとのテスト結果', newS3: '「テスト実行」で失敗したゾーンと理由が表示され、「修正」でその入力欄へ移動します。ダークモードとキーボード操作も追加されました。',
@@ -404,6 +411,7 @@ const I18N = {
     whyLaunch: '起動できませんでした。パスやコマンドが正しいか確認してください。',
     hintSelMid: 'ゾーン {0} — ドラッグで移動・端でサイズ · 矢印で移動 · Shift+矢印でサイズ · Del 削除',
     hintSelShort: 'ゾーン {0} · 矢印で移動 · Shift+矢印でサイズ · Del',
+    advOpts: '起動オプション', kGlobal: 'グローバルショートカット', gcols: 'グリッドの列数', grows: 'グリッドの行数', testTimeout: 'テストがタイムアウトしました。',
     kEditor: 'エディターのキー', kRegions: 'エリア間の移動', kZoneEdit: 'ゾーンの移動 · サイズ', kArrows: '矢印キー',
     hkPressEnter: 'Enter を押してから新しい組み合わせを押してください。', hkRisky: '他のプログラムのショートカット (例: VS Code) を横取りするおそれがあります。Ctrl+Alt の組み合わせをおすすめします。',
     runAllTpl: '{0}: このテンプレートを有効にして、アプリをすべて起動します。', runAllGlobal: '{0}: マウスのある画面で有効なテンプレートのアプリをすべて起動します。',
@@ -416,8 +424,11 @@ const I18N = {
 
 /** 지금 쓸 언어 코드. `setting`은 설정의 language 값, `system`은 Windows 표시 언어. */
 function resolveLanguage(setting, system) {
-  if (I18N[setting]) return setting;
-  return I18N[system] ? system : 'en';
+  for (const tag of [setting, system]) {
+    const code = String(tag || '').toLowerCase().split(/[-_]/, 1)[0];
+    if (Object.hasOwn(I18N, code)) return code;
+  }
+  return 'en';
 }
 let LANG = 'ko';
 /** 지금 언어의 문구. `{0}`, `{1}` … 자리에 값을 넣는다. */

@@ -6,7 +6,7 @@
   <a href="https://shrimpdev.win/ko/programs/windowsplit/"><img alt="shrimpdev.win에서 다운로드" src="https://img.shields.io/badge/Download-shrimpdev.win-0f6cbd"></a>
   <a href="https://github.com/shrimpdev-win/windowsplit/actions/workflows/check.yml"><img alt="Checks" src="https://github.com/shrimpdev-win/windowsplit/actions/workflows/check.yml/badge.svg"></a>
   <a href="LICENSE"><img alt="GPL-3.0-only" src="https://img.shields.io/badge/License-GPL--3.0-blue"></a>
-  <a href="https://shrimpdev.win/ko/programs/windowsplit/"><img alt="Version v0.9.0" src="https://img.shields.io/badge/Version-v0.9.0-326d54"></a>
+  <a href="https://shrimpdev.win/ko/programs/windowsplit/"><img alt="Version v0.9.1" src="https://img.shields.io/badge/Version-v0.9.1-326d54"></a>
   <img alt="Rust · WebView2" src="https://img.shields.io/badge/Stack-Rust%20%C2%B7%20WebView2-43556c">
   <img alt="Windows 10 · 11" src="https://img.shields.io/badge/Platform-Windows%2010%20%C2%B7%2011-0078d4">
   <img alt="EN · KO · ZH · JA" src="https://img.shields.io/badge/Languages-EN%20%C2%B7%20KO%20%C2%B7%20ZH%20%C2%B7%20JA-654e88">
@@ -32,8 +32,8 @@
 - **한 번에 제자리로.** `Shift`를 누른 채 창을 끌어 영역에 놓거나, `Ctrl+Alt+1`~`9`로 지금 창을 1~9번 영역에 보냅니다.
 - **앱 묶음.** 영역마다 프로그램·문서·URL을 지정해 두면 키 하나(`Ctrl+Alt+0` 또는 템플릿 전용 키)로 모두 열고 각자 자리에 놓습니다. 이미 열린 창은 다시 씁니다.
 - **작업마다, 모니터마다 다른 배치.** 템플릿을 여러 개 만들어 단축키로 바꾸고, 템플릿을 모니터에 묶을 수 있습니다.
-- **작고 안전합니다.** 실행 파일 약 1.5MB(설치 파일 약 0.6MB), 회원 가입·인터넷 연결·사용 기록 전송이 없습니다. 시계 옆 트레이에서 동작합니다.
-- **4개 언어, 라이트·다크.** 한국어·영어·중국어 간체·일본어를 지원하고, 편집기는 Windows 테마를 따릅니다.
+- **작고 안전합니다.** 실행 파일 약 1.5MB(모던 설치 파일 약 1.9MB), 회원 가입·인터넷 연결·사용 기록 전송이 없습니다. 시계 옆 트레이에서 동작합니다.
+- **4개 언어, 라이트·다크.** 한국어·영어·중국어 간체·일본어를 지원하고, 편집기와 모던 트레이 팝오버 모두 Windows 테마를 따릅니다.
 
 ## 다운로드 및 설치
 
@@ -61,14 +61,14 @@
 | `Ctrl+Alt+T` | 다음 템플릿으로 바꾸기 |
 | `Ctrl+Alt+F1` / `F2` / `F3` | 기본 템플릿으로 바꾸기 |
 
-템플릿마다의 단축키(템플릿 전환, 앱 묶음 실행)는 편집기에서 정합니다. 드래그 키는 트레이 메뉴 → *드래그 배치 키*(`Shift` / `Ctrl` / `Alt` / *키 없이*)에서, 전역 단축키는 `%APPDATA%\WindowSplit\config.json`의 `hotkeys`에서 바꿉니다.
+템플릿마다의 단축키(템플릿 전환, 앱 묶음 실행)는 편집기에서 정합니다. 드래그 키는 트레이 팝오버 → *드래그 배치 키*(*사용 안 함* / *항상* / `Shift`·`Ctrl`·`Alt` 단일 또는 `Ctrl+Shift` 같은 다중 조합)에서, 전역 단축키는 `%APPDATA%\WindowSplit\config.json`의 `hotkeys`에서 바꿉니다.
 
 ## 자세한 기능
 
 - **템플릿 편집기** — 템플릿 탭, 분할 모양, 칸 크기 직접 입력, 간격, 실행 취소/다시 실행, 영역 복사·잘라내기·붙여넣기, 키보드 조작(화살표 이동, `Shift`+화살표 크기, `F6` 구역 이동), 라이트·다크 테마.
 - **켜진 템플릿 표시** — 지금 쓰는 템플릿 탭에 초록 점이 붙고, **이 템플릿 켜기**로 바로 바꿉니다.
 - **영역별 테스트 결과** — 실패한 영역에 까닭(실행 안 됨, 창 못 찾음)을 표시하고 **고치기**로 바로 그 칸에 갑니다.
-- **지금 배치 가져오기** — 영역에 놓여 있는 창의 프로그램으로 영역의 앱을 채웁니다(트레이 메뉴의 *지금 배치된 앱을 이 템플릿에 저장*과 같은 기능).
+- **지금 배치 가져오기** — 영역에 놓여 있는 창의 프로그램으로 영역의 앱을 채웁니다(트레이 팝오버의 *현재 배치 저장*과 같은 기능).
 - **창 찾기 규칙** — 이미 열린 창을 다시 쓰거나 항상 새로 열고, 같은 프로그램의 창은 제목으로 구분합니다.
 - **Windows 시작 시 실행**, 시작할 때 앱 묶음 열기(늦게 연결되는 모니터 기다림 포함).
 - **IconDock** 그룹도 영역에 놓을 수 있습니다 — [docs/IconDock-연동.md](docs/IconDock-연동.md).
@@ -80,7 +80,7 @@ Windows 10/11과 Rust 안정 버전(MSVC)이 필요합니다.
 ```powershell
 cargo test --release
 cargo build --release                                            # target\release\winsplit.exe
-powershell -ExecutionPolicy Bypass -File installer\build.ps1     # dist\WindowSplit-Setup-<버전>.exe (NSIS 3 필요)
+powershell -ExecutionPolicy Bypass -File scripts\build-windows-setup.ps1  # dist\WindowSplit_<버전>_x64-setup.exe (NSIS 3 필요)
 ```
 
 템플릿 편집기(`ui/`)는 실행 파일에 함께 묶이는 HTML·CSS·JavaScript입니다. 설정은 `%APPDATA%\WindowSplit\config.json`에서 읽으며, 다른 파일로 시험하려면 `WINSPLIT_CONFIG`를 지정합니다. 자세한 내용은 [CONTRIBUTING.md](CONTRIBUTING.md)를 보세요.
